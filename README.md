@@ -60,6 +60,9 @@ layers. Record the result and your dry guitar in separate files.
 
 ![Guitar looper in amp-rack with three synced loops, a metronome and a recorder](.github/assets/studio.png)
 
+**Tune without leaving the app.** The built-in tuner covers standard, drop and open tunings, 6 to 8 strings and bass. It
+mutes your guitar while you tune, and your loops keep playing.
+
 **Keep your hands on the guitar.** The main studio controls can be mapped to MIDI pedals.
 
 ## Tested plugins

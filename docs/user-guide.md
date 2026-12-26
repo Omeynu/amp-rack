@@ -40,9 +40,17 @@ A loop keeps its sound when you change plugin. Overdubbing needs normal speed an
 stretch existing loops.
 
 **Recording** creates two 24-bit WAV files: what you hear, and the dry guitar. The metronome is never recorded.
+Each take has its own folder in `Music\Rack\Enregistrements`: `Son final.wav` is the result and `Guitare brute.wav` is
+the dry guitar.
 
 **Sessions** save your loops, tempo and plugin sound. Open the session menu at the right of the row. The same menu exports
 loops to WAV and assigns MIDI pedals (**Pédalier MIDI**).
+
+## Tuner
+
+Click **Accordeur**. It replaces the plugin and mutes the guitar until you close it with **Fermer** or Escape. Loops keep
+playing. **Chromatique** shows the nearest note. Pick a tuning to see its strings and aim for the nearest one. The second
+list sets the reference pitch, from 430 to 450 Hz.
 
 ## Window and look
 

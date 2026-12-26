@@ -50,5 +50,6 @@ Names and comments are in French.
 | `src/Studio.h`, `src/Audio.h` | audio engine: loops, metronome, recording |
 | `src/Sessions.h`, `src/Pedalier.h` | sessions, export, MIDI pedals |
 | `src/VueStudio.h`, `src/Reglages.h`, `src/Style.h` | Studio row, audio settings, look |
+| `src/Accordeur.h`, `src/VueAccordeur.h` | tuner: pitch detection and tunings, display |
 
 The audio thread runs `Studio::traiter`. Code called from there must never allocate memory, take a lock or wait.

@@ -45,6 +45,7 @@ namespace icones
     inline constexpr auto liste     = "M3 4h12M3 9h12M3 14h8";
     inline constexpr auto pleinEcran = "M3 7V3h4M11 3h4v4M15 11v4h-4M7 15H3v-4";
     inline constexpr auto studio    = "M3 6l6-3 6 3-6 3zM3 9.5l6 3 6-3M3 13l6 3 6-3";
+    inline constexpr auto accordeur = "M6 2v6a3 3 0 0 0 6 0V2M9 11v5";
     inline constexpr auto croix     = "M5 5l8 8M13 5l-8 8";
 
     inline void dessiner (juce::Graphics& g, const char* trace, juce::Rectangle<float> zone, juce::Colour couleur, bool plein = false)

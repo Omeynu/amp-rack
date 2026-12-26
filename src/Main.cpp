@@ -5,6 +5,7 @@
 #include "Onglets.h"
 #include "Panneau.h"
 #include "Reglages.h"
+#include "VueAccordeur.h"
 #include "VueStudio.h"
 
 using namespace juce;
@@ -21,6 +22,8 @@ public:
 
         for (auto* c : std::initializer_list<Component*> { &onglets, &commandes, &panneau, &vueStudio })
             addAndMakeVisible (c);
+        addChildComponent (accordeur);
+        accordeur.surFermer = [this] { accorder (false); };
         onglets.surChoix = [this] (const String& cle) { if (auto* p = trouver (cle)) choisir (*p); };
         panneau.surChoix = [this] (const Preset& p) { demander (p); };
         panneau.surLargeur = [this] (int l) { affichage.largeurPanneau = jlimit (240, 480, l); disposer(); };
@@ -31,6 +34,7 @@ public:
         commandes.audio.onClick     = [this] { ouvrirReglagesAudio(); };
         commandes.affichage.onClick = [this] { ouvrirAffichage(); };
         commandes.studio.onClick    = [this] { affichage.studio = ! affichage.studio; disposer(); };
+        commandes.accordeur.onClick = [this] { if (! occupe) accorder (! accordeur.isVisible()); };
         commandes.pleinEcran.onClick = [this] { if (surPleinEcran) surPleinEcran(); };
 
         formats.addFormat (std::make_unique<VST3PluginFormat>());
@@ -124,7 +128,7 @@ public:
             g.setGradientFill (ColourGradient (couleurs::halo, centre, couleurs::fond, centre.translated (jmax (zone.getWidth(), zone.getHeight()) * 0.7f, 0), true));
             g.fillRect (zone);
         }
-        if (editeur != nullptr)
+        if (editeur != nullptr && editeur->isVisible())
             DropShadow (Colours::black.withAlpha (0.55f), 36, { 0, 12 }).drawForRectangle (g, editeur->getBounds());
     }
 
@@ -140,6 +144,7 @@ public:
         if (affichage.panneau)
             panneau.setBounds (affichage.panneauADroite ? zone.removeFromRight (affichage.largeurPanneau) : zone.removeFromLeft (affichage.largeurPanneau));
         message.setBounds (zone.reduced (40));
+        accordeur.setBounds (zone);
         jassert (zone == zonePlugin());
         if (editeur != nullptr)
             placerEditeur (zone);
@@ -181,8 +186,8 @@ public:
     }
 
     // Les plugins ne descendent pas tous sous 640 x 391 : en deçà, ils seraient coupés ou couvriraient la liste.
-    // La barre de commandes demande, elle, 800 de large.
-    Point<int> tailleMinimale() const { return { jmax (affichage.studio ? 980 : 800, habillage().x + 640), jmax (habillage().y - (affichage.studio ? vueStudio.hauteur() - VueStudio::hauteurBarre : 0) + 400, affichage.colonne ? (int) places.size() * 56 : 0) }; }
+    // La barre de commandes demande, elle, 910 de large.
+    Point<int> tailleMinimale() const { return { jmax (affichage.studio ? 980 : 910, habillage().x + 640), jmax (habillage().y - (affichage.studio ? vueStudio.hauteur() - VueStudio::hauteurBarre : 0) + 400, affichage.colonne ? (int) places.size() * 56 : 0) }; }
 
     std::function<void()> surPleinEcran, surMinimum;
 
@@ -373,6 +378,7 @@ private:
             return;
 
         occupe = true;
+        accorder (false);
         quitterCourant();
         onglets.activer (p.nomFichier());
         commandes.montrerPreset ("Chargement...", nomCourt (p.description.name));
@@ -496,7 +502,7 @@ private:
             return;
         Timer::callAfterDelay (delai, [moi = SafePointer<Rack> (this), place = courant, numero = ++photo]
         {
-            if (moi == nullptr || moi->photo != numero || moi->courant != place || moi->editeur == nullptr)
+            if (moi == nullptr || moi->photo != numero || moi->courant != place || moi->editeur == nullptr || moi->accordeur.isVisible())
                 return;
             const auto fond = ambiance (capturerPlugin (*moi->editeur));
             if (! fond.isValid())
@@ -672,6 +678,21 @@ private:
     // Connue seulement une fois le plugin préparé, et changée par certains de ses réglages.
     void suivreLatence() { if (courant != nullptr) sortieAudio.changerLatencePlugin (courant->instance->getLatencySamples()); }
 
+    // La fenêtre native du plugin passerait par-dessus l'accordeur : on la cache.
+    void accorder (bool oui)
+    {
+        if (oui == accordeur.isVisible())
+            return;
+        accordeur.setVisible (oui);
+        if (editeur != nullptr)
+            editeur->setVisible (! oui);
+        message.setVisible (! oui && courant == nullptr);
+        commandes.montrerAccordeur (oui);
+        if (! oui)
+            photographierFond (900); // reprise impossible tant que l'accordeur cachait le plugin
+        repaint();
+    }
+
     void couper (bool oui)
     {
         muet = oui;
@@ -686,7 +707,7 @@ private:
         vueStudio.surHauteur     = [this] { if (affichage.studio) disposer(); };
         vueStudio.surModif       = [this] { sessionModifiee = true; vueStudio.nommerSession (session.getFileName(), true); };
         vueStudio.surEnregistrer = [this] { enregistrer(); };
-        vueStudio.surDossier     = [this] { dossierMusique().createDirectory(); dossierMusique().startAsProcess(); };
+        vueStudio.surDossier     = [this] { dossierEnregistrements().createDirectory(); dossierEnregistrements().startAsProcess(); };
         vueStudio.surSession     = [this] { ouvrirMenuSession(); };
         vueStudio.surExport      = [this] (Boucle& b) { exporter (b.nom, sessions::rendre (b)); };
         vueStudio.detailCourant  = [this] { return courant == nullptr ? String() : nomCourt (courant->description.name) + (nomPreset.isEmpty() ? "" : ", " + nomPreset); };
@@ -726,6 +747,11 @@ public:
     // Raccourcis du studio, seulement quand il est affiché.
     bool touche (const KeyPress& k)
     {
+        if (k == KeyPress::escapeKey && accordeur.isVisible())
+        {
+            accorder (false);
+            return true;
+        }
         if (! affichage.studio || k.getModifiers().isAnyModifierKeyDown())
             return false;
         const auto c = CharacterFunctions::toUpperCase ((juce_wchar) k.getKeyCode());
@@ -745,6 +771,7 @@ private:
     }
 
     File dossierSessions() const { return dossierMusique().getChildFile ("Sessions"); }
+    File dossierEnregistrements() const { return dossierMusique().getChildFile ("Enregistrements"); }
     File dossierReprise() const  { return dossier().getChildFile ("reprise"); }
 
     void enregistrer()
@@ -757,8 +784,9 @@ private:
                 alerte ("Enregistrement incomplet", String::fromUTF8 ("Le disque n'a pas suivi : il manque des passages dans cette prise."));
             return;
         }
-        const auto nom = File::createLegalFileName (Time::getCurrentTime().formatted ("%Y-%m-%d %Hh%Mm%S ") + vueStudio.detailCourant().replace (", ", " - "));
-        const auto erreur = studio.commencerEnregistrement (dossierMusique().getChildFile (nom + ".wav"), dossierMusique().getChildFile (nom + " (guitare brute).wav"));
+        const auto nom = File::createLegalFileName (Time::getCurrentTime().formatted ("%Y-%m-%d %Hh%Mm%S ") + vueStudio.detailCourant().replace (", ", " - ")).trimCharactersAtEnd (". "); // refusés par Windows en fin de dossier
+        const auto prise = dossierEnregistrements().getChildFile (nom);
+        const auto erreur = studio.commencerEnregistrement (prise.getChildFile ("Son final.wav"), prise.getChildFile ("Guitare brute.wav"));
         if (erreur.isNotEmpty())
             alerte (String::fromUTF8 ("Enregistrement impossible"), erreur);
     }
@@ -1015,6 +1043,7 @@ private:
     Onglets onglets { reglages };
     Commandes commandes { audioManager };
     VueStudio vueStudio { studio };
+    VueAccordeur accordeur { sortieAudio, reglages };
     std::unique_ptr<Reglages> fenetreAudio;
     TooltipWindow infobulles { nullptr };
     TimedCallback veille { [this] { surveiller(); } };

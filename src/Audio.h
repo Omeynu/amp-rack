@@ -62,16 +62,57 @@ public:
                 juce::FloatVectorOperations::clear (sortie[c], n);
         else
             lecteur.audioDeviceIOCallbackWithContext (entree, canauxEntree, sortie, canauxSortie, n, contexte);
+        if (accordage && tient && canaux > 0)
+            garderPourAccordeur (canaux, n);
+        // La guitare s'éteint et revient en un bloc, sans claquement ; les boucles, ajoutées ensuite, continuent.
+        const auto gain = accordage ? 0.0f : 1.0f;
+        const auto avant = std::exchange (dernierGain, gain);
+        for (int c = 0; c < canauxSortie && avant + gain < 2.0f; ++c)
+            for (int i = 0; i < n; ++i)
+                sortie[c][i] *= avant + (gain - avant) * (float) (i + 1) / (float) n;
         studio.traiter (guitare.getArrayOfReadPointers(), tient ? canaux : 0, sortie, canauxSortie, n);
     }
 
     Tete& playHead() { return tete; }
 
+    //================================================================ accordeur
+    double frequence() const { return studio.frequence(); }
+
+    // Coupe la guitare et la donne à lire par lireGuitare.
+    void accorder (bool oui)
+    {
+        if (oui)
+            for (float reste[1024]; lireGuitare (reste, 1024) > 0;) {} // du dernier accordage
+        accordage = oui;
+    }
+
+    int lireGuitare (float* cible, int max)
+    {
+        const auto r = file.read (max);
+        std::copy_n (tampon.data() + r.startIndex1, r.blockSize1, cible);
+        std::copy_n (tampon.data() + r.startIndex2, r.blockSize2, cible + r.blockSize1);
+        return r.blockSize1 + r.blockSize2;
+    }
+
 private:
+    // Les deux entrées ensemble : la guitare peut être branchée sur l'une ou l'autre.
+    void garderPourAccordeur (int canaux, int n)
+    {
+        int i = 0;
+        file.write (n).forEach ([&] (int place)
+        {
+            tampon[(size_t) place] = guitare.getSample (0, i) + (canaux > 1 ? guitare.getSample (1, i) : 0.0f);
+            ++i;
+        });
+    }
+
     juce::AudioProcessorPlayer& lecteur;
     Studio& studio;
     Tete tete;
     juce::AudioBuffer<float> guitare;
-    std::atomic<bool> enPause { false };
+    std::atomic<bool> enPause { false }, accordage { false };
+    float dernierGain = 1.0f;
+    std::vector<float> tampon = std::vector<float> (1 << 15);
+    juce::AbstractFifo file { 1 << 15 };
     std::atomic<int> latenceCarte { 0 }, latencePlugin { 0 };
 };

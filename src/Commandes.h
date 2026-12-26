@@ -59,7 +59,7 @@ public:
 
     explicit Commandes (juce::AudioDeviceManager& m) : niveaux (m)
     {
-        for (auto* c : std::initializer_list<juce::Component*> { &presets, &precedent, &suivant, &niveaux, &studio, &son, &audio, &affichage, &pleinEcran })
+        for (auto* c : std::initializer_list<juce::Component*> { &presets, &precedent, &suivant, &niveaux, &accordeur, &studio, &son, &audio, &affichage, &pleinEcran })
             addAndMakeVisible (c);
     }
 
@@ -74,6 +74,12 @@ public:
     {
         son.changer (muet ? icones::muet : icones::son, juce::String::fromUTF8 (muet ? "Son coupé" : "Son actif"));
         resized();
+    }
+
+    void montrerAccordeur (bool ouvert)
+    {
+        accordeur.teinte = ouvert ? std::optional (couleurs::accent) : std::nullopt;
+        accordeur.repaint();
     }
 
     void appliquer (const Affichage& a)
@@ -106,7 +112,7 @@ public:
     {
         auto zone = getLocalBounds().reduced (6, 8);
         presets.setBounds (zone.removeFromLeft (presets.largeur()));
-        for (auto* b : { &pleinEcran, &affichage, &audio, &son, &studio })
+        for (auto* b : { &pleinEcran, &affichage, &audio, &son, &studio, &accordeur })
         {
             b->setBounds (zone.removeFromRight (b->largeur()));
             zone.removeFromRight (2);
@@ -126,6 +132,7 @@ public:
     BoutonIcone presets   { icones::liste, "Presets" },
                 precedent { icones::precedent, juce::String::fromUTF8 ("Preset précédent"), false },
                 suivant   { icones::suivant, "Preset suivant", false },
+                accordeur { icones::accordeur, "Accordeur" },
                 studio    { icones::studio, "Studio" },
                 son       { icones::muet, juce::String::fromUTF8 ("Son coupé") },
                 audio     { icones::audio, "Audio / MIDI" },

@@ -2,6 +2,8 @@
 #include "../src/Presets.h"
 #include "Mesure.h"
 #include "StudioTests.h"
+#include "../src/Accordeur.h"
+#include "../src/Audio.h"
 #include "../src/Pedalier.h"
 #include "../src/Sessions.h"
 #include <iostream>
@@ -287,6 +289,97 @@ static void testerStudio()
     }
 }
 
+static void testerAccordeur()
+{
+    const auto corde = [] (double f, double hz, float volume = 0.2f)
+    {
+        std::vector<float> x ((size_t) accordeur::taille (hz));
+        Random hasard (1);
+        for (size_t i = 0; i < x.size(); ++i) // l'harmonique 2 domine souvent sur une corde grave
+            for (auto [rang, force] : { std::pair { 1, 0.5 }, std::pair { 2, 1.0 }, std::pair { 3, 0.5 }, std::pair { 5, 0.2 } })
+                x[i] += volume * (float) (force * std::sin (MathConstants<double>::twoPi * f * rang * (double) i / hz + rang)) + volume * 0.01f * (hasard.nextFloat() - 0.5f);
+        return x;
+    };
+    for (auto hz : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        for (auto& a : accordeur::accordages())
+            for (auto c : a.cordes)
+                for (auto decalage : { -20.0, 0.0, 7.0 })
+                {
+                    const auto e = accordeur::viser (accordeur::frequence (corde (440.0 * std::pow (2.0, (c - 69 + decalage / 100.0) / 12.0), hz), hz), a.cordes, 440.0);
+                    VERIFIE (e.note == c && std::abs (e.cents - decalage) < 1.0);
+                }
+    VERIFIE (juce::exactlyEqual (accordeur::frequence (corde (110, 48000, 0.0f), 48000), 0.0));
+    VERIFIE (juce::exactlyEqual (accordeur::frequence ({}, 48000), 0.0));
+    auto bruit = corde (110, 48000, 0.0f);
+    Random hasard (2);
+    for (auto& v : bruit) v = hasard.nextFloat() - 0.5f;
+    VERIFIE (juce::exactlyEqual (accordeur::frequence (bruit, 48000), 0.0));
+    VERIFIE (accordeur::viser (432.0, {}, 432.0).note == 69 && accordeur::nom (40) == "E2");
+    VERIFIE (accordeur::viser (73.42, { 40, 45 }, 440.0).note == 40); // corde très détendue : vise toujours la sienne
+}
+
+// L'accordeur reçoit la guitare et coupe le son du plugin, sans claquement.
+static void testerCoupure()
+{
+    struct Direct : AudioProcessorGraph {} graphe; // relie l'entrée à la sortie
+    using Noeud = AudioProcessorGraph::AudioGraphIOProcessor;
+    graphe.setPlayConfigDetails (1, 1, 48000, 64);
+    const auto e = graphe.addNode (std::make_unique<Noeud> (Noeud::audioInputNode)), s = graphe.addNode (std::make_unique<Noeud> (Noeud::audioOutputNode));
+    graphe.addConnection ({ { e->nodeID, 0 }, { s->nodeID, 0 } });
+
+    struct Carte : AudioIODevice
+    {
+        Carte() : AudioIODevice ("", "") {}
+        StringArray getOutputChannelNames() override { return { "1" }; }
+        StringArray getInputChannelNames() override { return { "1" }; }
+        Array<double> getAvailableSampleRates() override { return { 48000.0 }; }
+        Array<int> getAvailableBufferSizes() override { return { 64 }; }
+        int getDefaultBufferSize() override { return 64; }
+        String open (const BigInteger&, const BigInteger&, double, int) override { return {}; }
+        void close() override {}
+        bool isOpen() override { return true; }
+        void start (AudioIODeviceCallback*) override {}
+        void stop() override {}
+        bool isPlaying() override { return true; }
+        String getLastError() override { return {}; }
+        int getCurrentBufferSizeSamples() override { return 64; }
+        double getCurrentSampleRate() override { return 48000; }
+        int getCurrentBitDepth() override { return 24; }
+        BigInteger getActiveOutputChannels() const override { return 1; }
+        BigInteger getActiveInputChannels() const override { return 1; }
+        int getOutputLatencyInSamples() override { return 0; }
+        int getInputLatencyInSamples() override { return 0; }
+    } carte;
+    AudioProcessorPlayer lecteur;
+    Studio studio;
+    SortieAudio sortie (lecteur, studio);
+    sortie.audioDeviceAboutToStart (&carte);
+    lecteur.setProcessor (&graphe);
+    const std::vector<float> entree (64, 0.5f);
+    std::vector<float> sons (64);
+    const auto jouer = [&]
+    {
+        const float* in[] { entree.data() };
+        float* out[] { sons.data() };
+        sortie.audioDeviceIOCallbackWithContext (in, 1, out, 1, 64, {});
+    };
+    float lus[256];
+    for (int i = 0; i < 4; ++i) jouer();
+    VERIFIE (proche (sons[0], 0.5, 1e-6) && proche (sons[63], 0.5, 1e-6) && sortie.lireGuitare (lus, 256) == 0);
+    sortie.accorder (true);
+    jouer();
+    VERIFIE (sons[0] > 0.45f && proche (sons[63], 0, 1e-6));
+    jouer();
+    VERIFIE (proche (sons[0], 0, 1e-6) && sortie.lireGuitare (lus, 256) == 128 && proche (lus[127], 0.5, 1e-6));
+    sortie.accorder (false);
+    jouer();
+    VERIFIE (sons[0] < 0.05f && proche (sons[63], 0.5, 1e-6));
+    jouer();
+    VERIFIE (proche (sons[0], 0.5, 1e-6));
+    sortie.audioDeviceStopped();
+    lecteur.setProcessor (nullptr);
+}
+
 static void testerSessions()
 {
     const auto dossier = File::getSpecialLocation (File::tempDirectory).getNonexistentChildFile ("rack-session", {});
@@ -534,6 +627,8 @@ int main (int nombre, char** arguments)
     testerDeuxCouches();
     testerSuppression();
     testerSessions();
+    testerAccordeur();
+    testerCoupure();
     testerStudio();
     testerFiltres();
     testerListe();
