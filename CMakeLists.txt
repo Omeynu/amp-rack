@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # CRT statique : un seul exe, sans redistribuable Visual C++ à installer.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(Rack VERSION 0.4.0 LANGUAGES C CXX)
+project(Rack VERSION 0.4.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 

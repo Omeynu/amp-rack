@@ -54,20 +54,23 @@ public:
         auto zone = getLocalBounds().withTrimmedTop (62).reduced (24, 0).withTrimmedBottom (18);
         const auto h = zone.getHeight();
         const auto hCordes = cordes().empty() ? 0 : juce::jlimit (56, 150, h * 26 / 100);
-        const auto hCadran = juce::jlimit (64, 132, h * 24 / 100), hTexte = 44;
+        const auto hCadran = juce::jlimit (64, 132, h * 24 / 100), hTexte = 62;
         const auto hNote = juce::jlimit (80, 230, h - hCordes - hCadran - hTexte - 16);
         zone = zone.withSizeKeepingCentre (juce::jmin (860, zone.getWidth()), juce::jmin (h, hNote + hCadran + hTexte + hCordes + 16));
 
         dessinerNote (g, zone.removeFromTop (hNote));
         dessinerCadran (g, zone.removeFromTop (hCadran).toFloat());
-        const auto texte = zone.removeFromTop (hTexte);
+        auto texte = zone.removeFromTop (hTexte).withTrimmedTop (8);
         if (note >= 0)
         {
             const auto ecart = juce::roundToInt (cents);
             g.setColour (juste() ? couleurJuste() : couleurs::texte);
             g.setFont (police (19.0f, true));
             g.drawText (juste() ? juce::String ("Juste") : juce::String (ecart > 0 ? "+" : "") + juce::String (ecart) + juce::String::fromUTF8 (ecart > 0 ? " cents, détends la corde" : " cents, tends la corde"),
-                        texte, juce::Justification::centred);
+                        texte.removeFromTop (28), juce::Justification::centred);
+            g.setColour (couleurs::discret);
+            g.setFont (police (16.0f));
+            g.drawText (hertz (note + cents / 100.0) + ", cible " + hertz (note), texte, juce::Justification::centred);
         }
         zone.removeFromTop (16);
         if (hCordes > 0)
@@ -78,6 +81,7 @@ private:
     static constexpr int images = 40; // par seconde ; une analyse toutes les deux images
 
     const std::vector<int>& cordes() const { return accordeur::accordages()[(size_t) accordage.getSelectedId() - 1].cordes; }
+    juce::String hertz (double hauteur) const { return juce::String (accordeur::frequenceDe (hauteur, reference.getSelectedId()), 1).replaceCharacter ('.', ',') + " Hz"; }
     bool juste() const { return note >= 0 && std::abs (cents) < 3.0; }
     static juce::Colour couleurJuste() { return juce::Colour (couleurs::texte.getPerceivedBrightness() > 0.5f ? 0xff74e08f : 0xff0f6b34); }
 

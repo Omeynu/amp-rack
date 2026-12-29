@@ -50,11 +50,11 @@ loops to WAV and assigns MIDI pedals (**Pédalier MIDI**).
 
 Click **Accordeur**. It replaces the plugin and mutes the guitar until you close it with **Fermer** or Escape. Loops keep
 playing. **Chromatique** shows the nearest note. Pick a tuning to see its strings and aim for the nearest one. The second
-list sets the reference pitch, from 430 to 450 Hz.
+list sets the reference pitch, from 430 to 450 Hz. The frequency you play and the target (**cible**) appear under the dial.
 
 ## Window and look
 
-- Resize or maximize the window as you like: the plugin scales with it. Press F11 for full screen.
+- Drag an edge or a corner: the plugin scales and the window keeps its proportions. Press F11 for full screen.
 - Drag the tabs to reorder them.
 - **Affichage** changes the look, the tabs, and the position of the preset list and controls. Its last entry restores
   the defaults.

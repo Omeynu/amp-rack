@@ -29,6 +29,9 @@ namespace accordeur
 
     inline juce::String nom (int note, bool octave = true) { return juce::MidiMessage::getMidiNoteName (note, true, octave, 4); }
 
+    // « hauteur » en demi-tons MIDI, fractions comprises.
+    inline double frequenceDe (double hauteur, double la) { return la * std::pow (2.0, (hauteur - 69.0) / 12.0); }
+
     struct Ecart { int note; double cents; };
 
     // Note visée : la corde la plus proche, ou le demi-ton le plus proche sans accordage.

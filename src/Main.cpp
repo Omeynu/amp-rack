@@ -1,5 +1,6 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "Audio.h"
+#include "Cadrage.h"
 #include "Commandes.h"
 #include "Icones.h"
 #include "Onglets.h"
@@ -59,7 +60,10 @@ public:
         appliquerStyle();
         disposer();
         if (tailleLibre)
+        {
             changerTaille (reglages.getIntValue ("largeur", getWidth()), reglages.getIntValue ("hauteur", getHeight()));
+            hauteurVoulue = hauteurVisible();
+        }
         actualiser();
 
         veille.startTimer (500);
@@ -138,7 +142,7 @@ public:
         onglets.setBounds (affichage.colonne ? zone.removeFromLeft (onglets.epaisseur()) : zone.removeFromTop (onglets.epaisseur()));
         vueStudio.setVisible (affichage.studio);
         if (affichage.studio)
-            vueStudio.setBounds (zone.removeFromBottom (jmin (vueStudio.hauteur(), jmax (VueStudio::hauteurBarre, zone.getHeight() - 450))));
+            vueStudio.setBounds (zone.removeFromBottom (jmin (vueStudio.hauteur(), jmax (VueStudio::hauteurBarre, zone.getHeight() - Commandes::hauteur - cadrage().plancher))));
         commandes.setBounds (affichage.commandesEnBas ? zone.removeFromBottom (Commandes::hauteur) : zone.removeFromTop (Commandes::hauteur));
         panneau.setVisible (affichage.panneau);
         if (affichage.panneau)
@@ -147,18 +151,27 @@ public:
         accordeur.setBounds (zone);
         jassert (zone == zonePlugin());
         if (editeur != nullptr)
-            placerEditeur (zone);
+            mene ? centrerEditeur (zone) : placerEditeur (zone);
+        etaitAgrandie = etaitAgrandie || agrandie();
     }
 
     // Une taille que Rack n'a pas demandée vient de l'utilisateur : dès lors, c'est le plugin qui s'adapte.
     void tailleChangeeParFenetre()
     {
-        if (! changementInterne && ! agrandie() && getLocalBounds() != Rectangle<int> (derniereTaille.x, derniereTaille.y) && ! tailleLibre)
+        if (changementInterne || agrandie())
+            return;
+        // Retour d'une fenêtre agrandie : le plugin a pu changer entre-temps.
+        if (std::exchange (etaitAgrandie, false))
+            return Timer::callAfterDelay (1, [moi = SafePointer<Rack> (this)] { if (moi != nullptr) moi->ajuster(); });
+        if (getLocalBounds() == Rectangle<int> (derniereTaille.x, derniereTaille.y))
+            return;
+        if (! tailleLibre)
         {
             tailleLibre = true;
             reglages.setValue ("tailleLibre", true);
             resized();
         }
+        hauteurVoulue = hauteurVisible();
     }
 
     void enregistrerTaille()
@@ -178,10 +191,20 @@ public:
             tailleNaturelle = courant->tailleNaturelle = { editeur->getWidth(), editeur->getHeight() };
             return ajuster();
         }
-        const auto zone = zonePlugin();
         const auto demandeRecente = Time::getMillisecondCounter() - derniereDemande < 1000; // réponse tardive à notre demande
-        if (! demandeRecente && ! agrandie() && (editeur->getWidth() > zone.getWidth() || editeur->getHeight() > zone.getHeight()))
-            changerTaille (getWidth() + jmax (0, editeur->getWidth() - zone.getWidth()), getHeight() + jmax (0, editeur->getHeight() - zone.getHeight()));
+        if (! demandeRecente)
+        {
+            const auto autour = habillage() + Point<int> (editeur->getWidth(), editeur->getHeight());
+            if (! agrandie())
+                hauteurVoulue = editeur->getHeight();
+            if (const auto ecart = cadrage().epouser (hauteurVoulue) - autour; ! agrandie() && std::abs (ecart.x) <= 2 && std::abs (ecart.y) <= 2)
+            {
+                const ScopedValueSetter<bool> suivre (mene, true); // la fenêtre suit sa poignée
+                changerTaille (autour.x, autour.y);
+            }
+            else // il ne tient pas ou ne remplit plus sa place : on le recadre une fois la poignée lâchée
+                Timer::callAfterDelay (400, [moi = SafePointer<Rack> (this), numero = ++recadrage] { if (moi != nullptr && moi->recadrage == numero) moi->ajuster(); });
+        }
         centrerEditeur (zonePlugin());
     }
 
@@ -525,19 +548,13 @@ private:
         commandes.appliquer (affichage);
         panneau.appliquer (affichage);
 
-        // À taille libre, montrer ou cacher un élément change la fenêtre, pas l'échelle du plugin.
-        const auto ecart = habillage() - std::exchange (dernierHabillage, habillage());
-        const auto minimum = tailleMinimale();
-        const Point<int> voulue (jmax (minimum.x, getWidth() + ecart.x), jmax (minimum.y, getHeight() + ecart.y));
+        // Montrer ou cacher un élément change la fenêtre, pas l'échelle du plugin, tant que l'écran le permet.
         if (surMinimum)
         {
             const ScopedValueSetter<bool> interne (changementInterne, true);
             surMinimum();
         }
-        if (tailleLibre && ! agrandie())
-            changerTaille (voulue.x, voulue.y);
-        else
-            ajuster();
+        ajuster();
     }
 
     // Place prise autour du plugin.
@@ -560,6 +577,25 @@ private:
     {
         const auto* fenetre = findParentComponentOfClass<ResizableWindow>();
         return fenetre != nullptr && (fenetre->isFullScreen() || fenetre->isKioskMode());
+    }
+
+    bool etirable() const { return editeur == nullptr || editeur->isResizable(); }
+    Point<int> naturelle() const { return editeur != nullptr && tailleNaturelle.x > 0 && tailleNaturelle.y > 0 ? tailleNaturelle : Point<int> (largeurPlugin, hauteurPlugin); }
+
+    // Hauteur d'un plugin qui tient dans la place actuelle, sans les bandes.
+    int hauteurVisible() const { return jmin (zonePlugin().getHeight(), roundToInt ((double) zonePlugin().getWidth() * naturelle().y / naturelle().x)); }
+
+    Cadrage cadrage() const
+    {
+        const auto h = habillage();
+        const auto complet = affichage.studio ? vueStudio.hauteur() : 0;
+        Point<int> maximum (16000, 16000);
+        if (const auto ecran = zoneEcran())
+        {
+            const auto utile = tailleCadre().subtractedFrom (*ecran);
+            maximum = { utile.getWidth(), utile.getHeight() };
+        }
+        return Cadrage { tailleMinimale(), maximum, (double) naturelle().x / naturelle().y, h.x, h.y - complet, affichage.studio ? VueStudio::hauteurBarre : 0, complet }.caler();
     }
 
     // Vrai : le plugin s'adapte à la fenêtre. Faux : la fenêtre suit le plugin.
@@ -647,25 +683,36 @@ private:
     }
 
 public:
+    // La fenêtre épouse le plugin et reste entièrement sur l'écran, cadre Windows compris.
     void ajuster()
     {
-        if (adapter())
+        if (agrandie())
             return resized();
 
-        const auto h = habillage();
-        Point<int> voulue (h.x + (editeur != nullptr ? jmax (largeurPlugin, tailleNaturelle.x) : largeurPlugin),
-                           h.y + (editeur != nullptr ? jmax (400, tailleNaturelle.y) : hauteurPlugin));
+        const auto taille = cadrage().epouser (tailleLibre && etirable() ? hauteurVoulue : naturelle().y);
+        changerTaille (taille.x, taille.y);
+        if (const auto ecran = zoneEcran())
+        {
+            const auto cadre = tailleCadre();
+            auto* fenetre = getTopLevelComponent();
+            fenetre->setTopLeftPosition (fenetre->getBounds().constrainedWithin (cadre.subtractedFrom (*ecran)).getPosition());
+        }
+    }
 
-        // La fenêtre, cadre Windows compris, reste entièrement sur l'écran.
-        auto* fenetre = getTopLevelComponent();
-        auto* pair = getPeer();
-        const auto* ecran = pair != nullptr ? Desktop::getInstance().getDisplays().getDisplayForRect (fenetre->getBounds()) : nullptr;
-        if (ecran == nullptr)
-            return changerTaille (voulue.x, voulue.y);
-        const auto cadre = pair->getFrameSizeIfPresent();
-        const auto utile = (cadre ? *cadre : BorderSize<int>()).subtractedFrom (ecran->userBounds.toNearestInt());
-        changerTaille (jmin (voulue.x, utile.getWidth()), jmin (voulue.y, utile.getHeight()));
-        fenetre->setTopLeftPosition (fenetre->getBounds().constrainedWithin (utile).getPosition());
+    // Taille du contenu quand l'utilisateur tire un bord de la fenêtre.
+    Point<int> tirer (Point<int> voulue, bool enLargeur, bool enHauteur) const { return etirable() ? cadrage().tirer (voulue, enLargeur, enHauteur) : voulue; }
+
+    std::optional<Rectangle<int>> zoneEcran() const
+    {
+        const auto* ecran = getPeer() != nullptr ? Desktop::getInstance().getDisplays().getDisplayForRect (getTopLevelComponent()->getBounds()) : nullptr;
+        return ecran != nullptr ? std::optional (ecran->userBounds.toNearestInt()) : std::nullopt;
+    }
+
+    BorderSize<int> tailleCadre() const
+    {
+        const auto* pair = getPeer();
+        const auto cadre = pair != nullptr ? pair->getFrameSizeIfPresent() : ComponentPeer::OptionalBorderSize();
+        return cadre ? *cadre : BorderSize<int>();
     }
 
 private:
@@ -1037,9 +1084,10 @@ private:
     Image fondPlugin;
     int64 presetDuFond = 0;
     int photo = 0;
-    Point<int> tailleNaturelle, derniereTaille, dernierHabillage;
+    Point<int> tailleNaturelle, derniereTaille;
+    int hauteurVoulue = hauteurPlugin, recadrage = 0; // hauteur du plugin choisie par l'utilisateur
     uint32 derniereDemande = 0;
-    bool tailleLibre = false, changementInterne = false, placement = false;
+    bool tailleLibre = false, changementInterne = false, placement = false, mene = false, etaitAgrandie = false;
     Onglets onglets { reglages };
     Commandes commandes { audioManager };
     VueStudio vueStudio { studio };
@@ -1062,6 +1110,7 @@ struct Fenetre : DocumentWindow
     {
         setUsingNativeTitleBar (true);
         setResizable (true, false);
+        setConstrainer (&contrainte);
         rack->surMinimum = [this] { limiter(); };
         limiter();
         rack->surPleinEcran = [this] { basculerPleinEcran(); };
@@ -1096,7 +1145,9 @@ struct Fenetre : DocumentWindow
     void limiter()
     {
         const auto minimum = rack->tailleMinimale();
-        setResizeLimits (minimum.x + 20, minimum.y + 45, 16000, 16000);
+        const auto cadre = rack->getPeer() != nullptr ? rack->tailleCadre() : BorderSize<int> (35, 10, 10, 10); // valeurs courantes, avant l'affichage
+        contrainte.setMinimumSize (minimum.x + cadre.getLeftAndRight(), minimum.y + cadre.getTopAndBottom());
+        setBoundsConstrained (getBounds());
     }
 
     // Une fenêtre agrandie est d'abord restaurée, sinon Windows perd sa taille normale.
@@ -1141,8 +1192,33 @@ struct Fenetre : DocumentWindow
 
     void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
 
+    // Un bord tiré garde les proportions du plugin : l'autre dimension suit, sans sortir de l'écran.
+    struct Contrainte : ComponentBoundsConstrainer
+    {
+        explicit Contrainte (Fenetre& f) : fenetre (f) {}
+
+        void checkBounds (Rectangle<int>& b, const Rectangle<int>& avant, const Rectangle<int>& limites, bool haut, bool gauche, bool bas, bool droite) override
+        {
+            ComponentBoundsConstrainer::checkBounds (b, avant, limites, haut, gauche, bas, droite);
+            if (! (haut || gauche || bas || droite))
+                return;
+            const auto cadre = fenetre.rack->tailleCadre();
+            const auto t = fenetre.rack->tirer ({ b.getWidth() - cadre.getLeftAndRight(), b.getHeight() - cadre.getTopAndBottom() }, gauche || droite, haut || bas)
+                         + Point<int> (cadre.getLeftAndRight(), cadre.getTopAndBottom());
+            b = { gauche ? b.getRight() - t.x : b.getX(), haut ? b.getBottom() - t.y : b.getY(), t.x, t.y };
+            if (const auto ecran = fenetre.rack->zoneEcran())
+            {
+                if (! haut)               b.setY (jmin (b.getY(), jmax (ecran->getY(), ecran->getBottom() - t.y)));
+                if (! gauche && ! droite) b.setX (jmin (b.getX(), jmax (ecran->getX(), ecran->getRight() - t.x)));
+            }
+        }
+
+        Fenetre& fenetre;
+    };
+
     PropertiesFile& reglages;
     Rack* rack; // détenu par la fenêtre
+    Contrainte contrainte { *this };
     bool pret = false, etaitAgrandie = false;
 };
 

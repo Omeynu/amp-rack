@@ -4,6 +4,7 @@
 #include "StudioTests.h"
 #include "../src/Accordeur.h"
 #include "../src/Audio.h"
+#include "../src/Cadrage.h"
 #include "../src/Pedalier.h"
 #include "../src/Sessions.h"
 #include <iostream>
@@ -289,6 +290,41 @@ static void testerStudio()
     }
 }
 
+// Le plugin remplit sa place, sauf si l'écran ou la taille minimale l'empêchent.
+static void testerCadrage()
+{
+    const Cadrage brut { { 940, 540 }, { 2000, 1000 }, 970.0 / 741.0, 300, 132 };
+    const auto c = brut.caler();
+    const auto bande = [] (const Cadrage& k, Point<int> t) { return (t.x - k.cote) - k.pluginPour (t.y) * k.ratio; };
+    for (auto [l, h] : { std::pair { true, false }, std::pair { false, true }, std::pair { true, true } })
+        for (int x = 700; x < 1400; x += 37)
+            for (int y = 400; y < 950; y += 41)
+            {
+                const auto t = c.tirer ({ x, y }, l, h);
+                VERIFIE (std::abs (bande (c, t)) <= 1.4 && t.x >= 940 && t.y >= 621 && t.y <= 1000);
+            }
+    VERIFIE (c.tirer ({ 1270, 600 }, true, false) == Point<int> (1270, 873) && c.tirer ({ 900, 873 }, false, true) == Point<int> (1270, 873));
+    VERIFIE (c.tirer ({ 1800, 900 }, true, false) == Point<int> (1800, 1000)); // plus de place en hauteur : seules les bandes grandissent
+    VERIFIE (c.epouser (741) == Point<int> (1270, 873));
+    VERIFIE (c.epouser (3000).y == 1000 && std::abs (bande (c, c.epouser (3000))) <= 1.4);
+    VERIFIE (std::abs (bande (c, c.epouser (100))) <= 1.4 && c.epouser (100).x == 940);
+
+    // Studio : il cède ses boucles avant que le plugin ne soit trop petit pour la largeur
+    auto s = brut;
+    s.barre = 52; s.complet = 352;
+    s = s.caler();
+    VERIFIE (s.minimum.y == 673 && s.pluginPour (984) == 500 && s.pluginPour (700) == 489 && s.pluginPour (673) == 489);
+    VERIFIE (s.epouser (741) == Point<int> (300 + roundToInt (516 * s.ratio), 1000));
+    VERIFIE (s.tirer ({ 1200, 700 }, false, true).y == 700);
+    s.complet = 900; // plus haut que l'écran
+    VERIFIE (s.epouser (741).y == 1000 && s.epouser (741).x == 940);
+
+    // Écran plus petit que le minimum
+    const Cadrage petit { { 940, 540 }, { 800, 500 }, 970.0 / 741.0, 300, 132 };
+    VERIFIE (petit.caler().minimum == petit.minimum);
+    VERIFIE (petit.epouser (741) == Point<int> (940, 540) && petit.tirer ({ 1200, 700 }, true, true).y == 540);
+}
+
 static void testerAccordeur()
 {
     const auto corde = [] (double f, double hz, float volume = 0.2f)
@@ -315,6 +351,7 @@ static void testerAccordeur()
     for (auto& v : bruit) v = hasard.nextFloat() - 0.5f;
     VERIFIE (juce::exactlyEqual (accordeur::frequence (bruit, 48000), 0.0));
     VERIFIE (accordeur::viser (432.0, {}, 432.0).note == 69 && accordeur::nom (40) == "E2");
+    VERIFIE (proche (accordeur::frequenceDe (40, 440.0), 82.407, 0.001) && proche (accordeur::frequenceDe (69, 432.0), 432.0, 1e-9));
     VERIFIE (accordeur::viser (73.42, { 40, 45 }, 440.0).note == 40); // corde très détendue : vise toujours la sienne
 }
 
@@ -627,6 +664,7 @@ int main (int nombre, char** arguments)
     testerDeuxCouches();
     testerSuppression();
     testerSessions();
+    testerCadrage();
     testerAccordeur();
     testerCoupure();
     testerStudio();
