@@ -8,6 +8,10 @@
 #include "../src/Pedalier.h"
 #include "../src/Sessions.h"
 #include <iostream>
+#if JUCE_LINUX
+ #include <csignal>
+ #include <sys/resource.h>
+#endif
 
 using namespace juce;
 static int echecs = 0;
@@ -22,8 +26,18 @@ static void testerPresets()
                  perso { File (racine + chemin ("/x/Mantra/User/Zed.xml")), "Mantra", "User" };
     VERIFIE (correspond (usine, "nolly  lead") && correspond (usine, "bob") && correspond (usine, ""));
     VERIFIE (! correspond (usine, "nolly crunch"));
-    VERIFIE (avant (perso, usine, {}));
-    VERIFIE (avant (usine, perso, { usine.cle() }));
+    const Preset alice { File (racine + chemin ("/x/Archetype Nolly X/Artists/Alice/Zoe.xml")), "Archetype Nolly X", "Artists/Alice" }, bob10 { File (racine + chemin ("/x/Archetype Nolly X/Artists/Bob/Clean 10.xml")), "Archetype Nolly X", "Artists/Bob" },
+                 bob9 { File (racine + chemin ("/x/Archetype Nolly X/Artists/Bob/Clean 9.xml")), "Archetype Nolly X", "Artists/Bob" };
+    const auto ordre = [&] (const Favoris& f)
+    {
+        std::vector<Preset> l { bob10, usine, perso, bob9, alice };
+        trier (l.begin(), l.end(), f);
+        StringArray noms;
+        for (auto& p : l) noms.add (p.nom());
+        return noms.joinIntoString (",");
+    };
+    VERIFIE (ordre ({}) == "Zed,Zoe,Clean 9,Clean 10,Clean Lead");
+    VERIFIE (ordre ({ usine.cle() }) == "Clean Lead,Zed,Zoe,Clean 9,Clean 10");
 
     // Preset tel que stocké sur disque
     ValueTree preset ("nolly-x"), modele ("appModel"), sous ("subModels"), reverb ("reverb"), midi ("midiMap");
@@ -50,8 +64,8 @@ static void testerPresets()
     AudioProcessor::copyXmlToBinary (etat, hote);
 
     const auto resultat = etatAvecPreset (hote, fichier.getMemoryBlock(), 42);
-    VERIFIE (presetModifie (hote) && ! presetModifie (resultat) && ! presetModifie ({}));
-    VERIFIE (presetAffiche (resultat) == 42 && presetAffiche (hote) == 0);
+    VERIFIE (presetAffiche (hote).modifie && ! presetAffiche (resultat).modifie && ! presetAffiche ({}).modifie);
+    VERIFIE (presetAffiche (resultat).uid == 42 && presetAffiche (hote).uid == 0);
     // Valeur relevée dans Archetype Nolly X pour ce fichier
     VERIFIE (String ("C:\\ProgramData\\Neural DSP\\Archetype Nolly X\\User\\Stress Relief.xml").hashCode64() == -7168423074715881611LL);
     MemoryBlock relu;
@@ -78,8 +92,8 @@ static void testerPresets()
     AudioProcessor::copyXmlToBinary (*parseXML ("<appModel presetChanged='true' gain='7'><subModels/></appModel>"), interne2);
     etat2.createNewChildElement ("IComponent")->addTextElement (interne2.toBase64Encoding());
     AudioProcessor::copyXmlToBinary (etat2, hote2);
-    VERIFIE (presetModifie (hote2) && ! presetModifie (etatAvecPreset (hote2, fichier.getMemoryBlock(), 42)));
-    VERIFIE (! presetModifie (etatSansAsterisque (hote2)));
+    VERIFIE (presetAffiche (hote2).modifie && ! presetAffiche (etatAvecPreset (hote2, fichier.getMemoryBlock(), 42)).modifie);
+    VERIFIE (! presetAffiche (etatSansAsterisque (hote2)).modifie);
 
     VERIFIE (etatAvecPreset (hote, MemoryBlock ("n'importe quoi", 14), 42).isEmpty());
     VERIFIE (etatAvecPreset ({}, fichier.getMemoryBlock(), 42).isEmpty());
@@ -102,6 +116,26 @@ static void testerFiltres()
     const auto m = preset ("mayer", "<appModel selectedAmp='1'><eq dumbleCompressorActive='true' twoRockCompressorActive='true'/><ampParameters sectionActive='false'/></appModel>");
     VERIFIE (m.ampli.isEmpty() && m.effets == StringArray ("Compresseur"));
     VERIFIE (preset ("mantra", "<appModel/>").ampli.isEmpty() && preset ("nolly-x", "<appModel selectedAmp='9'/>").ampli.isEmpty());
+
+    {   // Un preset n'est relu que si son fichier a changé
+        const auto f = File::getSpecialLocation (File::tempDirectory).getNonexistentChildFile ("rack-preset", ".xml");
+        const auto ecrire = [&] (const char* ampli)
+        {
+            ValueTree racine ("nolly-x");
+            racine.appendChild (ValueTree::fromXml (String ("<appModel selectedAmp='") + ampli + "'><ampParameters/></appModel>"), nullptr);
+            f.deleteFile();
+            FileOutputStream sortie (f);
+            racine.writeToStream (sortie);
+        };
+        ecrire ("1");
+        const auto un = analyserSiChange (f, -1);
+        VERIFIE (un && un->ampli == "Crunch" && ! analyserSiChange (f, un->date));
+        ecrire ("3");
+        f.setLastModificationTime (Time (un->date + 5000));
+        const auto deux = analyserSiChange (f, un->date);
+        VERIFIE (deux && deux->ampli == "Lead");
+        f.deleteFile();
+    }
 
     const Preset usine { File::getSpecialLocation (File::tempDirectory).getChildFile ("A.xml"), "Archetype Nolly X", "Artists/Bob" };
     Filtres f;
@@ -175,6 +209,20 @@ static void testerStudio()
         b.s.toutSupprimer();
         b.jouer (2, silence);
         VERIFIE (b.s.liste().empty() && b.s.longueurBase() == 0);
+    }
+
+    {   // Une longue boucle s'arrête au dernier tour entier avant 20 minutes, pas au double
+        Banc b;
+        b.s.preparer (100.0);
+        b.s.ajouter (boucleSinus (20000, 40, 100), 20000, 0);
+        b.s.lireOuArreter();
+        b.jouer (1, silence);
+        auto* a = b.s.nouvelle ("A", {});
+        while (a->etat != Boucle::enregistre) b.jouer (1, silence);
+        b.jouer (10800, silence);
+        b.s.terminer();
+        for (int i = 0; i < 2000 && a->etat != Boucle::joue; ++i) b.jouer (10, silence);
+        VERIFIE (a->etat == Boucle::joue && a->longueur == 120000);
     }
 
     {   // Latence compensée : un son joué « latence » après le début se retrouve au début de la boucle
@@ -276,6 +324,32 @@ static void testerStudio()
             r->read (&t, 0, 1000, 0, true, true);
             VERIFIE (proche (t.getMagnitude (0, 1000), 0.5, 0.001));
         }
+        // En cours de prise, l'en-tête annonce déjà le son écrit : un plantage laisse un fichier lisible
+        VERIFIE (b.s.commencerEnregistrement (dossier.getChildFile ("p.wav"), dossier.getChildFile ("q.wav")).isEmpty());
+        b.jouer (100, [] (int) { return 0.5f; }, 128);
+        int64 lisibles = 0;
+        for (int i = 0; i < 300 && lisibles < 5000; ++i)
+        {
+            Thread::sleep (10);
+            std::unique_ptr<AudioFormatReader> r (formats.createReaderFor (dossier.getChildFile ("p.wav")));
+            lisibles = r != nullptr ? r->lengthInSamples : 0;
+        }
+        VERIFIE (lisibles >= 5000 && b.s.arreterEnregistrement());
+       #if JUCE_LINUX
+        {   // Disque plein : signalé
+            const auto ancien = std::signal (SIGXFSZ, SIG_IGN);
+            rlimit avant {}, plein {};
+            getrlimit (RLIMIT_FSIZE, &avant);
+            plein = avant;
+            plein.rlim_cur = 20000;
+            setrlimit (RLIMIT_FSIZE, &plein);
+            VERIFIE (b.s.commencerEnregistrement (dossier.getChildFile ("r.wav"), dossier.getChildFile ("s.wav")).isEmpty() && ! b.s.ecritureEnEchec());
+            b.jouer (100, [] (int) { return 0.5f; }, 128);
+            VERIFIE (! b.s.arreterEnregistrement());
+            setrlimit (RLIMIT_FSIZE, &avant);
+            std::signal (SIGXFSZ, ancien);
+        }
+       #endif
         // Une prise s'arrête si la carte son change de fréquence
         VERIFIE (b.s.commencerEnregistrement (dossier.getChildFile ("g.wav"), dossier.getChildFile ("h.wav")).isEmpty());
         b.s.preparer (1000.0);
@@ -432,6 +506,12 @@ static void testerSessions()
     VERIFIE (sessions::sauver (b.s, dossier.getChildFile ("S"), "Archetype Nolly X", MemoryBlock ("etat", 4)));
     VERIFIE (sessions::sauver (b.s, dossier.getChildFile ("S"), "Archetype Nolly X", MemoryBlock ("etat", 4))); // remplacement
     VERIFIE (dossier.getNumberOfChildFiles (File::findDirectories) == 1);
+    // Un fichier rangé là par l'utilisateur survit au remplacement, même coupé en route
+    dossier.getChildFile ("S/export.wav").replaceWithText ("x");
+    dossier.getChildFile ("S.ancien/notes.txt").create();
+    VERIFIE (sessions::sauver (b.s, dossier.getChildFile ("S"), "Archetype Nolly X", MemoryBlock ("etat", 4)));
+    VERIFIE (dossier.getChildFile ("S/export.wav").loadFileAsString() == "x" && dossier.getChildFile ("S/notes.txt").exists());
+    VERIFIE (dossier.getNumberOfChildFiles (File::findDirectories) == 1 && dossier.getChildFile ("S").getNumberOfChildFiles (File::findFiles) == 5);
 
     Banc c; // même fréquence
     const auto lu = sessions::charger (c.s, dossier.getChildFile ("S"));
@@ -452,6 +532,20 @@ static void testerSessions()
     if (! d.s.liste().empty())
         VERIFIE (proche (d.s.liste()[0]->prises[0]->a (800)[0], 0.5) && proche (d.s.liste()[0]->prises[0]->a (1500)[0], 0));
 
+    {   // Import : le premier WAV fixe la base, le suivant est complété jusqu'au tour suivant
+        AudioBuffer<float> son (1, 1500);
+        for (int i = 0; i < 1500; ++i) son.setSample (0, i, 0.5f);
+        const auto wav = dossier.getChildFile ("Accompagnement.wav");
+        VERIFIE (sessions::ecrireWav (wav, son, 2000.0, 24));
+        Banc i;
+        VERIFIE (sessions::importer (i.s, wav).isEmpty() && i.s.longueurBase() == 750 && i.s.liste()[0]->nom == "Accompagnement");
+        VERIFIE (sessions::importer (c.s, wav).isEmpty() && c.s.liste().size() == 2 && c.s.longueurBase() == 1000 && c.s.liste()[1]->longueur == 1000);
+        auto& p = *c.s.liste()[1]->prises[0];
+        VERIFIE (proche (p.a (700)[1], 0.5) && proche (p.a (800)[0], 0));
+        VERIFIE (sessions::importer (c.s, dossier.getChildFile ("S/session.xml")).isNotEmpty() && c.s.liste().size() == 2);
+        c.s.supprimer (*c.s.liste()[1]);
+    }
+
     // Session abîmée : les boucles présentes restent
     dossier.getChildFile ("S/boucle-1-couche-1.wav").deleteFile();
     VERIFIE (sessions::charger (c.s, dossier.getChildFile ("S")).erreur.isNotEmpty() && c.s.liste().size() == 1);
@@ -459,6 +553,39 @@ static void testerSessions()
 
     VERIFIE (Pedalier::cle (MidiMessage::controllerEvent (1, 64, 127)) == 64 && Pedalier::cle (MidiMessage::controllerEvent (1, 64, 0)) == -1);
     VERIFIE (Pedalier::cle (MidiMessage::programChange (3, 5)) == ((2 << 16) | (2 << 8) | 5) && Pedalier::cle (MidiMessage::noteOff (1, 60)) == -1);
+}
+
+// Une pédale commande une action ou un preset, jamais les deux, et s'en souvient.
+static void testerPedalier()
+{
+    PropertiesFile reglages (File::getSpecialLocation (File::tempDirectory).getNonexistentChildFile ("rack-pedalier", ".xml"), {});
+    String rappele;
+    int action = -1;
+    Pedalier p (reglages);
+    p.surPreset = [&] (const String& c) { rappele = c; };
+    p.surAction = [&] (int a) { action = a; };
+    p.apprendrePreset ("Mantra/User/Mon son");
+    VERIFIE (p.apprend ("Mantra/User/Mon son") && ! p.apprend ("autre"));
+    p.recevoir (5);
+    VERIFIE (rappele.isEmpty() && ! p.apprend ("Mantra/User/Mon son") && p.decrirePreset ("Mantra/User/Mon son") == "CC 5, canal 1");
+    p.recevoir (5);
+    VERIFIE (rappele == "Mantra/User/Mon son" && action == -1);
+    p.apprendrePreset ("Mantra/User/Mon son"); // change de pédale
+    p.recevoir (6);
+    VERIFIE (p.decrirePreset ("Mantra/User/Mon son") == "CC 6, canal 1");
+    rappele = {};
+    Pedalier relu (reglages);
+    relu.surPreset = p.surPreset;
+    relu.recevoir (5);
+    VERIFIE (rappele.isEmpty());
+    relu.recevoir (6);
+    VERIFIE (rappele == "Mantra/User/Mon son");
+    p.apprendre (Pedalier::accordeur); // la pédale quitte le preset
+    p.recevoir (6);
+    rappele = {};
+    p.recevoir (6);
+    VERIFIE (rappele.isEmpty() && action == Pedalier::accordeur);
+    reglages.getFile().deleteFile();
 }
 
 static File dossierTemporaire()
@@ -492,6 +619,17 @@ static void testerBase()
     Banc c;
     c.s.preparer (48000.0);
     VERIFIE (sessions::charger (c.s, s).erreur.isEmpty() && c.s.longueurBase() == 4800 && c.s.liste().size() == 2 && c.s.liste()[1]->longueur == 9600);
+
+    // Valeurs abîmées : refusées, ou remplacées par défaut, sans planter.
+    const auto original = xml.loadFileAsString();
+    for (auto [avant, apres] : { std::pair { "base=\"0\"", "base=\"3000000000\"" }, { "base=\"0\"", "base=\"9000000000000000\"" }, { "frequence=\"48000.0\"", "frequence=\"nan\"" }, { "frequence=\"48000.0\"", "frequence=\"1e12\"" } })
+    {
+        VERIFIE (original.contains (avant) && xml.replaceWithText (original.replace (avant, apres)));
+        VERIFIE (sessions::charger (c.s, s).erreur.isNotEmpty() && c.s.liste().size() == 2);
+    }
+    VERIFIE (xml.replaceWithText (original.replace ("bpm=\"120.0\"", "bpm=\"nan\"").replace ("volume=\"1.0\"", "volume=\"nan\"")));
+    VERIFIE (sessions::charger (c.s, s).erreur.isEmpty() && c.s.metronome.bpm == 120.0 && proche (c.s.liste()[0]->volume, 0.8));
+    VERIFIE (xml.replaceWithText (original));
 
     // Une première prise en cours n'a pas de base : la session déjà sur le disque reste.
     Banc d;
@@ -653,6 +791,7 @@ int main (int nombre, char** arguments)
 {
     if (nombre > 1 && String (arguments[1]) == "--mesure")
     {
+        mesurerInterface();
         mesurerMoteur();
         return 0;
     }
@@ -664,6 +803,7 @@ int main (int nombre, char** arguments)
     testerDeuxCouches();
     testerSuppression();
     testerSessions();
+    testerPedalier();
     testerCadrage();
     testerAccordeur();
     testerCoupure();

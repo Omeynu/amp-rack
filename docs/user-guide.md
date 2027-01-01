@@ -44,7 +44,10 @@ Each take has its own folder in `Music\Rack\Enregistrements`: `Son final.wav` is
 the dry guitar.
 
 **Sessions** save your loops, tempo and plugin sound. Open the session menu at the right of the row. The same menu exports
-loops to WAV and assigns MIDI pedals (**Pédalier MIDI**).
+loops to WAV, imports a WAV as a loop (**Importer un WAV comme boucle**) and assigns MIDI pedals (**Pédalier MIDI**). A
+pedal can run an action, such as opening the tuner or muting the sound, or recall the preset currently shown.
+
+Finished loops are saved to disk as you go, so a plugin crash does not lose them.
 
 ## Tuner
 

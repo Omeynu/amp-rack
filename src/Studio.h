@@ -353,7 +353,7 @@ public:
     }
 
     bool enregistrementEnCours() const { return enregistreur.load() != nullptr; }
-    bool enregistrementIncomplet() const { const auto* e = enregistreur.load(); return e != nullptr && e->perte; }
+    bool ecritureEnEchec() const { const auto* e = enregistreur.load(); return e != nullptr && e->echec; } // disque plein ou débranché
 
     // Deux WAV 24 bits : le son final et la guitare sans effet. Rend un message d'erreur, vide si tout va bien.
     juce::String commencerEnregistrement (const juce::File& fichierFinal, const juce::File& fichierBrut)
@@ -361,21 +361,25 @@ public:
         if (enregistreur.load() != nullptr || hz <= 0)
             return "Aucune interface audio ouverte.";
         auto e = std::make_unique<Enregistreur>();
-        e->sorties[0] = ouvrir (fichierFinal);
-        e->sorties[1] = ouvrir (fichierBrut);
+        e->sorties[0] = ouvrir (fichierFinal, e->echec);
+        e->sorties[1] = ouvrir (fichierBrut, e->echec);
         if (e->sorties[0] == nullptr || e->sorties[1] == nullptr)
             return juce::String::fromUTF8 ("Impossible d'écrire dans ") + fichierFinal.getParentDirectory().getFullPathName();
         enregistreur = e.release();
         return {};
     }
 
-    void arreterEnregistrement()
+    // Faux s'il manque des passages dans la prise.
+    bool arreterEnregistrement()
     {
         std::unique_ptr<Enregistreur> e (enregistreur.exchange (nullptr));
         if (e == nullptr)
-            return;
+            return true;
         attendreFilAudio();
-        e->vider(); // le reste du tampon ; la destruction attend la fin de l'écriture sur disque
+        e->vider(); // le reste du tampon
+        for (auto& s : e->sorties)
+            s.reset(); // attend la fin de l'écriture sur disque
+        return ! e->perte && ! e->echec;
     }
 
     // Position en temps, pour les plugins synchronisés.
@@ -411,10 +415,10 @@ private:
     struct Enregistreur
     {
         static constexpr int tampon = 512;
+        std::atomic<bool> perte { false }, echec { false }; // tampon débordé ; écriture refusée. Avant « sorties », qui s'en servent jusqu'au bout
         std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> sorties[2];
         float final[2][tampon], brut[2][tampon];
         int rempli = 0;
-        std::atomic<bool> perte { false };
 
         void ajouter (const float* fg, const float* fd, const float* bg, const float* bd, int n)
         {
@@ -441,12 +445,23 @@ private:
         }
     };
 
-    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> ouvrir (const juce::File& f)
+    // JUCE ne signale pas un échec d'écriture sur son fil : le flux le retient.
+    struct Flux : juce::FileOutputStream
+    {
+        Flux (const juce::File& f, std::atomic<bool>& e) : juce::FileOutputStream (f), echec (e) {}
+        ~Flux() override { flush(); }
+        bool write (const void* d, size_t n) override { return noter (juce::FileOutputStream::write (d, n)); }
+        void flush() override { juce::FileOutputStream::flush(); noter (true); }
+        bool noter (bool ok) { ok = ok && getStatus().wasOk(); if (! ok) echec = true; return ok; }
+        std::atomic<bool>& echec;
+    };
+
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> ouvrir (const juce::File& f, std::atomic<bool>& echec)
     {
         if (! f.getParentDirectory().createDirectory() || f.exists())
             return nullptr;
-        auto flux = f.createOutputStream();
-        if (flux == nullptr)
+        auto flux = std::make_unique<Flux> (f, echec);
+        if (flux->failedToOpen())
             return nullptr;
         std::unique_ptr<juce::OutputStream> sortie (std::move (flux));
         auto w = juce::WavAudioFormat().createWriterFor (sortie, juce::AudioFormatWriterOptions().withSampleRate (hz).withNumChannels (2).withBitsPerSample (24));
@@ -454,7 +469,9 @@ private:
             return nullptr;
         if (! ecriture.isThreadRunning())
             ecriture.startThread();
-        return std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (w.release(), ecriture, 1 << 18);
+        auto fil = std::make_unique<juce::AudioFormatWriter::ThreadedWriter> (w.release(), ecriture, 1 << 18);
+        fil->setFlushInterval ((int) hz * 5); // en-tête tenu à jour : un plantage ne perd que les dernières secondes
+        return fil;
     }
 
     void commander (Commande c)
@@ -547,17 +564,18 @@ private:
     // Durée finale d'une prise : libre, en mesures, ou 1, 2, 4, 8... fois la première boucle.
     juce::int64 arrondir (juce::int64 duree)
     {
+        const auto maximum = hz * Prise::maxBlocs; // au-delà, la session ne se rouvrirait plus
         if (base > 0)
         {
             juce::int64 k = 1;
             while (k * base < duree - base * 15 / 100) // un arrêt un peu tardif ne double pas la boucle
                 k *= 2;
-            return k * base;
+            return juce::jmin (k, juce::jmax<juce::int64> (1, (juce::int64) maximum / base)) * base;
         }
         if (attenteTemps < 0)
             return juce::jmax<juce::int64> (duree, (juce::int64) (hz / 10));
         const auto mesure = metronome.temps * echantillonsParTemps();
-        const auto k = juce::jmax (1.0, std::ceil ((double) duree / mesure - 0.15));
+        const auto k = juce::jmax (1.0, juce::jmin (std::ceil ((double) duree / mesure - 0.15), std::floor (maximum / mesure)));
         tempsDeBase = k * metronome.temps;
         return juce::roundToInt (k * mesure);
     }

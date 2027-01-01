@@ -1,6 +1,35 @@
 #pragma once
 #include "../src/Studio.h"
+#include "../src/Presets.h"
 #include <iostream>
+
+// Les deux attentes de l'interface : tri de la liste au démarrage, parcours du dossier VST3 à chaque retour sur la fenêtre.
+inline void mesurerInterface()
+{
+    const auto mediane = [] (const char* nom, auto&& f)
+    {
+        std::vector<double> t;
+        for (int i = 0; i < 9; ++i)
+        {
+            const auto d = juce::Time::getMillisecondCounterHiRes();
+            f();
+            t.push_back (juce::Time::getMillisecondCounterHiRes() - d);
+        }
+        std::cout << nom << " : premier " << t[0] << " ms, ";
+        std::sort (t.begin(), t.end());
+        std::cout << "mediane " << t[4] << " ms\n";
+    };
+    std::vector<Preset> presets;
+    juce::Random hasard (1);
+    for (int i = 0; i < 3030; ++i)
+    {
+        const auto plugin = "Archetype Plugin " + juce::String (i % 12) + " X", dossier = i % 5 != 0 ? "Artists/Nom " + juce::String (i % 40) : juce::String ("User");
+        presets.push_back ({ juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile (plugin + "/" + dossier + "/Preset " + juce::String (hasard.nextInt (100000)) + ".xml"), plugin, dossier });
+    }
+    mediane ("tri de 3030 presets", [&] { auto l = presets; trier (l.begin(), l.end(), {}); });
+    juce::VST3PluginFormat vst3;
+    mediane ("dossier VST3", [&] { vst3.searchPathsForPlugins (vst3.getDefaultLocationsToSearch(), true, false); });
+}
 
 // Nanosecondes par bloc de 128 échantillons à 48 kHz : médiane et écart interquartile de 40 séries.
 inline void mesurerMoteur()

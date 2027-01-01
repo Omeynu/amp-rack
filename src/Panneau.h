@@ -38,7 +38,7 @@ public:
     {
         // À chaque retour sur la fenêtre : dater quelques dossiers suffit, relire 3 000 fichiers ne sert que s'ils ont changé.
         if (plugins == nomsPlugins && inchanges (dossiers))
-            return;
+            return lireAnalyses(); // un preset a pu être réenregistré sur place
         plugins = nomsPlugins;
        #ifdef RACK_DOSSIER_PRESETS
         const juce::File racine (RACK_DOSSIER_PRESETS);
@@ -46,7 +46,7 @@ public:
         const auto racine = juce::File::getSpecialLocation (juce::File::commonApplicationDataDirectory).getChildFile ("Neural DSP");
        #endif
         tous = listerPresets (racine, plugins, dossiers);
-        std::sort (tous.begin(), tous.end(), [] (auto& a, auto& b) { return avant (a, b, {}); });
+        trier (tous.begin(), tous.end(), {});
         filtrer();
         lireAnalyses();
     }
@@ -88,6 +88,16 @@ public:
         selectionner();
     }
 
+    // Preset rappelé par une pédale ; rien s'il n'existe plus.
+    void choisirCle (const juce::String& cle)
+    {
+        const auto p = std::find_if (tous.begin(), tous.end(), [&] (auto& q) { return q.cle() == cle; });
+        if (p == tous.end())
+            return;
+        choisir (*p);
+        selectionner();
+    }
+
     void paint (juce::Graphics& g) override
     {
         g.fillAll (couleurs::panneau);
@@ -100,7 +110,7 @@ public:
         {
             g.setColour (couleurs::discret);
             g.setFont (police (14.0f));
-            g.drawFittedText (isThreadRunning() ? "Lecture des presets..." : "Aucun preset ne correspond.", liste.getBounds().removeFromTop (60), juce::Justification::centred, 2);
+            g.drawFittedText (analyses.empty() ? "Lecture des presets..." : "Aucun preset ne correspond.", liste.getBounds().removeFromTop (60), juce::Justification::centred, 2);
         }
     }
 
@@ -133,17 +143,19 @@ private:
     };
 
     // Amplis et effets sont lus à part : ouvrir 3 000 fichiers bloquerait l'interface.
-    // shortcut: un preset modifié pendant la session garde son ancienne analyse, à relire par date si cela gêne.
+    // Seuls les fichiers nouveaux ou modifiés sont ouverts.
     void lireAnalyses()
     {
-        if (isThreadRunning())
+        aRelire = enLecture;
+        if (enLecture || tous.empty())
             return; // reprend de lui-même à la fin de la lecture en cours
         aLire.clear();
         for (auto& p : tous)
-            if (! analyses.contains (p.uid))
-                aLire.push_back (p.fichier);
-        if (! aLire.empty())
-            startThread (juce::Thread::Priority::low);
+        {
+            const auto a = analyses.find (p.uid);
+            aLire.emplace_back (p.fichier, a == analyses.end() ? -1 : a->second.date);
+        }
+        enLecture = startThread (juce::Thread::Priority::low);
     }
 
     void filtrer()
@@ -158,7 +170,7 @@ private:
         }
         // « tous » est déjà trié : les favoris remontent, et eux seuls sont à trier.
         const auto suite = std::stable_partition (visibles.begin(), visibles.end(), [this] (auto& p) { return favoris.contains (p.cle()); });
-        std::sort (visibles.begin(), suite, [this] (auto& a, auto& b) { return avant (a, b, favoris); });
+        trier (visibles.begin(), suite, favoris);
 
         actifs.clear();
         const auto pastille = [this] (const juce::String& nom, std::function<void()> retirer)
@@ -393,24 +405,26 @@ private:
     void run() override
     {
         std::map<juce::int64, Analyse> lues;
-        for (auto& f : aLire)
+        for (auto& [f, date] : aLire)
         {
             if (threadShouldExit())
                 return;
-            juce::MemoryBlock donnees;
-            if (f.getSize() < tailleMaxPreset)
-                f.loadFileAsData (donnees);
-            lues[f.hashCode64()] = analyser (donnees);
+            if (auto a = analyserSiChange (f, date))
+                lues[f.hashCode64()] = std::move (*a);
         }
         juce::MessageManager::callAsync ([moi = soi, resultat = std::move (lues)]() mutable
         {
             if (moi == nullptr)
                 return;
-            moi->analyses.merge (resultat);
-            if (moi->filtres.actif())
+            const auto change = ! resultat.empty();
+            resultat.merge (moi->analyses); // les nouvelles remplacent les anciennes
+            moi->analyses = std::move (resultat);
+            if (change && moi->filtres.actif())
                 moi->filtrer();
             moi->stopThread (1000); // il n'a plus rien à faire que finir
-            moi->lireAnalyses();    // des presets ont pu arriver pendant la lecture
+            moi->enLecture = false;
+            if (moi->aRelire)
+                moi->lireAnalyses(); // des presets ont pu arriver pendant la lecture
         });
     }
 
@@ -423,12 +437,12 @@ private:
     Filtres filtres;
     std::vector<Preset> tous, visibles;
     std::vector<Ligne> lignes;
-    std::vector<juce::File> aLire;
+    std::vector<std::pair<juce::File, juce::int64>> aLire; // et la date de la dernière lecture
     std::map<juce::int64, Analyse> analyses;
     std::vector<std::unique_ptr<Pastille>> actifs;
     juce::TextEditor recherche;
     BoutonIcone boutonFiltres { icones::filtre, "Filtres", true, true };
     juce::ListBox liste;
     Poignee poignee;
-    bool aDroite = false, compact = false;
+    bool aDroite = false, compact = false, enLecture = false, aRelire = false;
 };

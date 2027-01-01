@@ -35,7 +35,7 @@ public:
         commandes.audio.onClick     = [this] { ouvrirReglagesAudio(); };
         commandes.affichage.onClick = [this] { ouvrirAffichage(); };
         commandes.studio.onClick    = [this] { affichage.studio = ! affichage.studio; disposer(); };
-        commandes.accordeur.onClick = [this] { if (! occupe) accorder (! accordeur.isVisible()); };
+        commandes.accordeur.onClick = [this] { agir (Pedalier::accordeur); };
         commandes.pleinEcran.onClick = [this] { if (surPleinEcran) surPleinEcran(); };
 
         formats.addFormat (std::make_unique<VST3PluginFormat>());
@@ -316,6 +316,7 @@ private:
         if (p == nullptr)
             return;
         enAttente = preset;
+        etatEnAttente.reset(); // le dernier choix l'emporte
         if (p == courant && ! occupe)
             appliquerPreset();
         else
@@ -350,8 +351,9 @@ private:
                 return;
             MemoryBlock etat;
             place->instance->getStateInformation (etat);
-            moi->montrerPreset (etat);
-            if (uidApplique == 0 || presetAffiche (etat) != uidApplique || ! presetModifie (etat))
+            const auto affiche = presetAffiche (etat);
+            moi->montrerPreset (affiche);
+            if (uidApplique == 0 || affiche.uid != uidApplique || ! affiche.modifie)
                 return;
             const auto propre = etatSansAsterisque (etat);
             place->instance->setStateInformation (propre.getData(), (int) propre.getSize());
@@ -363,6 +365,9 @@ private:
     // Un preset choisi ou un bouton tourné dans le plugin : on relit son nom une fois le calme revenu.
     void surveiller()
     {
+        if (studio.ecritureEnEchec())
+            enregistrer(); // arrête et prévient tout de suite, sans attendre la fin du morceau
+        protegerBoucles();
         if (reglageBouge.exchange (false))
         {
             aRelire = true;
@@ -378,17 +383,20 @@ private:
             return;
         MemoryBlock etat;
         courant->instance->getStateInformation (etat);
-        montrerPreset (etat);
+        montrerPreset (presetAffiche (etat));
+        garderEtat (*courant, etat); // un plugin qui plante emporte Rack ; un échec sera signalé à la fermeture du plugin
     }
 
-    void montrerPreset (const MemoryBlock& etat)
+    bool garderEtat (const Place& p, const MemoryBlock& etat) const { return etat.isEmpty() || fichierEtat (dossier(), p.description).replaceWithData (etat.getData(), etat.getSize()); }
+
+    void montrerPreset (const PresetAffiche& affiche)
     {
-        const auto uid = presetAffiche (etat);
-        if (std::exchange (presetDuFond, uid) != uid)
+        if (std::exchange (presetDuFond, affiche.uid) != affiche.uid)
             photographierFond (900);
-        const auto* p = panneau.surligner (uid);
+        const auto* p = panneau.surligner (affiche.uid);
         nomPreset = p == nullptr ? String() : p->nom();
-        commandes.montrerPreset (p == nullptr ? "Aucun preset" : p->nom() + (presetModifie (etat) ? " *" : ""), nomCourt (courant->description.name));
+        clePreset = p == nullptr ? String() : p->cle();
+        commandes.montrerPreset (p == nullptr ? "Aucun preset" : p->nom() + (affiche.modifie ? " *" : ""), nomCourt (courant->description.name));
     }
 
     // Appelés depuis n'importe quel fil, audio compris : on ne fait que lever un drapeau.
@@ -417,6 +425,8 @@ private:
         reglages.setValue ("chargement", p.description.name);
         reglages.saveIfNeeded();
 
+        // Le son d'une session n'est donné qu'à son plugin, et abandonné s'il ne s'ouvre pas.
+        const auto etatSession = etatEnAttente && etatEnAttente->first == p.nomFichier() ? std::exchange (etatEnAttente, std::nullopt) : std::nullopt;
         String erreur;
         auto presetApplique = false;
         if (p.instance == nullptr)
@@ -436,11 +446,8 @@ private:
             p.instance->addListener (this);
             p.instance->setPlayHead (&sortieAudio.playHead());
             presetApplique = enAttente.has_value();
-            if (! etatEnAttente.isEmpty())
-            {
-                p.instance->setStateInformation (etatEnAttente.getData(), (int) etatEnAttente.getSize());
-                etatEnAttente.reset();
-            }
+            if (etatSession)
+                p.instance->setStateInformation (etatSession->second.getData(), (int) etatSession->second.getSize());
             appliquerPreset();
             brancher();
             editeur.reset (p.instance->createEditorAndMakeActive());
@@ -467,9 +474,11 @@ private:
         reglages.saveIfNeeded();
         occupe = false;
 
-        // Un autre preset a pu être demandé pendant le chargement.
+        // Un autre preset ou une session a pu être demandé pendant le chargement.
         if (enAttente)
             demander (Preset (*enAttente));
+        else if (auto* suivant = etatEnAttente ? trouver (etatEnAttente->first) : nullptr)
+            choisir (*suivant);
         else if (courant != nullptr && ! presetApplique)
             relirePlusTard (0);
     }
@@ -493,9 +502,8 @@ private:
 
         MemoryBlock etat;
         p.instance->getStateInformation (etat);
-        const auto fichier = fichierEtat (dossier(), p.description);
-        if (! etat.isEmpty() && ! fichier.replaceWithData (etat.getData(), etat.getSize()))
-            alerte (String::fromUTF8 ("Réglages non enregistrés"), fichier.getFullPathName());
+        if (! garderEtat (p, etat))
+            alerte (String::fromUTF8 ("Réglages non enregistrés"), fichierEtat (dossier(), p.description).getFullPathName());
     }
 
     void appliquerStyle()
@@ -759,6 +767,7 @@ private:
         vueStudio.surExport      = [this] (Boucle& b) { exporter (b.nom, sessions::rendre (b)); };
         vueStudio.detailCourant  = [this] { return courant == nullptr ? String() : nomCourt (courant->description.name) + (nomPreset.isEmpty() ? "" : ", " + nomPreset); };
         pedalier.surAction       = [this] (int a) { agir (a); };
+        pedalier.surPreset       = [this] (const String& cle) { panneau.choisirCle (cle); };
 
         auto& m = studio.metronome;
         m.choisirMesure (reglages.getIntValue ("metronome.mesure", 2));
@@ -786,6 +795,8 @@ private:
             case Pedalier::tap:             return vueStudio.taper();
             case Pedalier::presetPrecedent: return panneau.avancer (-1);
             case Pedalier::presetSuivant:   return panneau.avancer (1);
+            case Pedalier::accordeur:       if (! occupe) accorder (! accordeur.isVisible()); return;
+            case Pedalier::couperSon:       return couper (! muet);
             default: break;
         }
     }
@@ -825,10 +836,8 @@ private:
     {
         if (studio.enregistrementEnCours())
         {
-            const auto perte = studio.enregistrementIncomplet();
-            studio.arreterEnregistrement();
-            if (perte)
-                alerte ("Enregistrement incomplet", String::fromUTF8 ("Le disque n'a pas suivi : il manque des passages dans cette prise."));
+            if (! studio.arreterEnregistrement())
+                alerte ("Enregistrement incomplet", String::fromUTF8 ("Le disque n'a pas suivi ou est plein : il manque des passages dans cette prise."));
             return;
         }
         const auto nom = File::createLegalFileName (Time::getCurrentTime().formatted ("%Y-%m-%d %Hh%Mm%S ") + vueStudio.detailCourant().replace (", ", " - ")).trimCharactersAtEnd (". "); // refusés par Windows en fin de dossier
@@ -858,12 +867,20 @@ private:
         for (auto& d : dossierSessions().findChildFiles (File::findDirectories, false))
             if (d.getChildFile ("session.xml").existsAsFile() && ! d.getFileName().endsWith (".nouveau") && ! d.getFileName().endsWith (".ancien"))
                 ouvrir.addItem (d.getFileName(), true, d == session, [this, cible = d] { siBouclesGardees ([this, cible] { chargerSession (cible); }); });
-        for (int a = 0; a < Pedalier::nombre; ++a)
+        const auto ajouterPedale = [&pedales] (const String& nom, bool attend, const String& pedale, std::function<void()> apprendre, std::function<void()> oublier)
         {
             PopupMenu p;
-            p.addItem (String::fromUTF8 ("Apprendre : appuie ensuite sur la pédale"), [this, a] { pedalier.apprendre (a); });
-            p.addItem ("Oublier", [this, a] { pedalier.oublier (a); });
-            pedales.addSubMenu (Pedalier::nom (a) + "  (" + (pedalier.apprentissage() == a ? String::fromUTF8 ("en attente d'une pédale") : pedalier.decrire (a)) + ")", p);
+            p.addItem (String::fromUTF8 ("Apprendre : appuie ensuite sur la pédale"), std::move (apprendre));
+            p.addItem ("Oublier", std::move (oublier));
+            pedales.addSubMenu (nom + "  (" + (attend ? String::fromUTF8 ("en attente d'une pédale") : pedale) + ")", p);
+        };
+        for (int a = 0; a < Pedalier::nombre; ++a)
+            ajouterPedale (Pedalier::nom (a), pedalier.apprentissage() == a, pedalier.decrire (a), [this, a] { pedalier.apprendre (a); }, [this, a] { pedalier.oublier (a); });
+        if (clePreset.isNotEmpty())
+        {
+            pedales.addSeparator();
+            ajouterPedale (String::fromUTF8 ("Rappeler « ") + nomPreset + String::fromUTF8 (" »"), pedalier.apprend (clePreset), pedalier.decrirePreset (clePreset),
+                           [this, cle = clePreset] { pedalier.apprendrePreset (cle); }, [this, cle = clePreset] { pedalier.oublierPreset (cle); });
         }
         const auto vide = studio.liste().empty();
         m.addItem ("Nouvelle session", [this] { siBouclesGardees ([this] { studio.toutSupprimer(); poserSession ({}); }); });
@@ -872,9 +889,24 @@ private:
         m.addItem ("Enregistrer sous...", ! vide, false, [this] { demanderNom(); });
         m.addSeparator();
         m.addItem (String::fromUTF8 ("Exporter le mélange en WAV..."), ! vide, false, [this] { exporter (session == File() ? "Boucles" : session.getFileName(), sessions::rendreMix (studio)); });
+        m.addItem ("Importer un WAV comme boucle...", studio.enCours() == nullptr, false, [this] { importer(); });
         m.addItem ("Changer le dossier des enregistrements...", [this] { choisirDossier(); });
         m.addSubMenu (String::fromUTF8 ("Pédalier MIDI"), pedales);
         m.showMenuAsync (PopupMenu::Options().withTargetScreenArea (vueStudio.localAreaToGlobal (vueStudio.zoneSession())));
+    }
+
+    void importer()
+    {
+        choixFichier = std::make_unique<FileChooser> ("Importer un WAV comme boucle", dossierMusique(), "*.wav");
+        choixFichier->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+                                   [this] (const FileChooser& c)
+                                   {
+                                       if (c.getResult() == File())
+                                           return;
+                                       if (const auto erreur = studio.enCours() != nullptr ? "Finis d'abord la boucle en cours." : sessions::importer (studio, c.getResult()); erreur.isNotEmpty())
+                                           return alerte ("Import impossible", erreur);
+                                       vueStudio.surModif();
+                                   });
     }
 
     void choisirDossier()
@@ -904,7 +936,9 @@ private:
         {
             if (moi == nullptr || moi->fenetreNom == nullptr)
                 return;
-            const auto nom = File::createLegalFileName (moi->fenetreNom->getTextEditorContents ("nom").trim()).trimCharactersAtEnd (". ");
+            auto nom = File::createLegalFileName (moi->fenetreNom->getTextEditorContents ("nom").trim()).trimCharactersAtEnd (". ");
+            if (nom.endsWithIgnoreCase (".nouveau") || nom.endsWithIgnoreCase (".ancien"))
+                nom = nom.replaceCharacter ('.', ' '); // réservés au remplacement d'une session
             moi->fenetreNom.reset();
             if (choix != 1 || nom.isEmpty())
                 return;
@@ -938,6 +972,7 @@ private:
     {
         session = d;
         sessionModifiee = false;
+        prisesGardees.clear();
         if (std::exchange (repriseRendue, false))
             dossierReprise().deleteRecursively(); // enregistrée ou abandonnée : elle n'a plus à revenir
         vueStudio.actualiserTout();
@@ -957,11 +992,12 @@ private:
         poserSession (d);
         if (auto* p = trouver (c.plugin); p != nullptr && ! c.etatPlugin.isEmpty())
         {
+            enAttente.reset();
             if (p == courant)
                 p->instance->setStateInformation (c.etatPlugin.getData(), (int) c.etatPlugin.getSize());
             else
             {
-                etatEnAttente = c.etatPlugin;
+                etatEnAttente.emplace (c.plugin, c.etatPlugin);
                 choisir (*p);
             }
             reglageBouge = true;
@@ -981,13 +1017,46 @@ private:
         reglages.setValue ("metronome.pan", m.pan.load());
         reglages.setValue ("metronome.decompte", m.decompte.load());
         if (sessionModifiee && ! studio.liste().empty())
-        {
-            if (! repriseRendue)
-                sessions::mettreDeCote (dossierReprise()); // une reprise jamais relue n'est pas remplacée
-            ecrireSession (dossierReprise());
-        }
+            garderBoucles();
         else if (repriseRendue)
             dossierReprise().deleteRecursively();
+    }
+
+    bool garderBoucles()
+    {
+        if (! repriseRendue)
+            sessions::mettreDeCote (dossierReprise()); // une reprise jamais relue n'est pas remplacée
+        const auto ecrite = ecrireSession (dossierReprise());
+        repriseRendue = repriseRendue || ecrite;
+        return ecrite;
+    }
+
+    std::vector<std::shared_ptr<Prise>> toutesLesPrises() const
+    {
+        std::vector<std::shared_ptr<Prise>> p;
+        for (auto& b : studio.liste())
+            p.insert (p.end(), b->prises.begin(), b->prises.end());
+        return p;
+    }
+
+    // Un plugin qui plante emporte Rack : chaque boucle ou couche finie est aussitôt copiée sur le disque.
+    // shortcut: copie faite sur le fil de l'interface, à passer sur un autre si de longues boucles la figent.
+    void protegerBoucles()
+    {
+        const auto& liste = studio.liste();
+        if (! sessionModifiee || occupe || std::any_of (liste.begin(), liste.end(), [] (auto& b) { return b->etat != Boucle::joue; }))
+            return;
+        auto prises = toutesLesPrises();
+        if (prises == prisesGardees)
+            return;
+        prisesGardees = std::move (prises);
+        if (! liste.empty())
+        {
+            if (! garderBoucles())
+                alerte (String::fromUTF8 ("Boucles non protégées"), String::fromUTF8 ("Un plantage les ferait perdre. Impossible d'écrire dans ") + dossierReprise().getFullPathName());
+        }
+        else if (std::exchange (repriseRendue, false))
+            dossierReprise().deleteRecursively(); // toutes supprimées par l'utilisateur
     }
 
     void reprendre()
@@ -1002,6 +1071,7 @@ private:
         repriseRendue = true; // le dossier reste jusqu'au prochain enregistrement : un plantage ne perd rien
         session = File();
         sessionModifiee = true;
+        prisesGardees = toutesLesPrises();
         vueStudio.nommerSession ({}, true);
     }
 
@@ -1071,9 +1141,10 @@ private:
     SortieAudio sortieAudio { lecteur, studio };
     Pedalier pedalier { reglages };
     File session;
-    MemoryBlock etatEnAttente;
-    String nomPreset;
-    bool sessionModifiee = false, repriseRendue = false;
+    std::optional<std::pair<String, MemoryBlock>> etatEnAttente; // plugin et son d'une session à ouvrir
+    String nomPreset, clePreset;
+    bool sessionModifiee = false, repriseRendue = false; // repriseRendue : le dossier « reprise » contient les boucles actuelles
+    std::vector<std::shared_ptr<Prise>> prisesGardees;   // celles du dossier « reprise »
     std::unique_ptr<FileChooser> choixFichier;
     std::unique_ptr<AlertWindow> fenetreNom;
     std::unique_ptr<AudioProcessorEditor> editeur; // après places : détruit avant les instances

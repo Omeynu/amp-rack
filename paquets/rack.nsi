@@ -16,7 +16,7 @@ VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Rack"
 VIAddVersionKey "FileDescription" "Installation de Rack"
 VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" "Usage personnel"
+VIAddVersionKey "LegalCopyright" "Omeynu, licence AGPL v3"
 
 !include MUI2.nsh
 !define MUI_ICON "../ressources/rack.ico"

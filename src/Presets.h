@@ -59,7 +59,7 @@ inline const juce::StringArray& famillesAmpli() { static const juce::StringArray
 inline const juce::StringArray& famillesEffet() { static const juce::StringArray f { "Reverb", "Delay", "Modulation", "Drive", "Compresseur" }; return f; }
 
 // Ce qu'un preset utilise vraiment, lu dans son fichier.
-struct Analyse { juce::String ampli; juce::StringArray effets; };
+struct Analyse { juce::String ampli; juce::StringArray effets; juce::int64 date = -1; }; // date du fichier lu
 
 namespace detail
 {
@@ -142,6 +142,20 @@ inline Analyse analyser (const juce::MemoryBlock& fichier)
     return a;
 }
 
+// Rien si le fichier n'a pas changé depuis la date connue.
+inline std::optional<Analyse> analyserSiChange (const juce::File& f, juce::int64 dateConnue)
+{
+    const auto date = f.getLastModificationTime().toMilliseconds();
+    if (date == dateConnue)
+        return {};
+    juce::MemoryBlock donnees;
+    if (f.getSize() < tailleMaxPreset)
+        f.loadFileAsData (donnees);
+    auto a = analyser (donnees);
+    a.date = date;
+    return a;
+}
+
 struct Filtres
 {
     juce::StringArray plugins, amplis, effets;
@@ -180,17 +194,27 @@ inline bool correspond (const Preset& p, const juce::String& recherche)
 }
 
 // Favoris, puis presets de l'utilisateur, puis usine ; ensuite par plugin, artiste (usine) et nom.
-inline bool avant (const Preset& a, const Preset& b, const Favoris& favoris)
+// Chaque clé n'est calculée qu'une fois : le faire à chaque comparaison figeait l'interface.
+inline void trier (std::vector<Preset>::iterator debut, std::vector<Preset>::iterator fin, const Favoris& favoris)
 {
-    const auto rang = [&] (const Preset& p) { return favoris.contains (p.cle()) ? 0 : p.deLUtilisateur() ? 1 : 2; };
-    if (rang (a) != rang (b))
-        return rang (a) < rang (b);
-    if (const auto c = nomCourt (a.plugin).compareNatural (nomCourt (b.plugin)); c != 0)
-        return c < 0;
-    if (rang (a) == 2)
-        if (const auto c = a.groupe().compareNatural (b.groupe()); c != 0)
-            return c < 0;
-    return a.nom().compareNatural (b.nom()) < 0;
+    struct Cle { int rang; juce::String plugin, groupe, nom; Preset preset; };
+    std::vector<Cle> cles;
+    for (auto p = debut; p != fin; ++p)
+    {
+        const auto rang = favoris.contains (p->cle()) ? 0 : p->deLUtilisateur() ? 1 : 2;
+        cles.push_back ({ rang, nomCourt (p->plugin), rang == 2 ? p->groupe() : juce::String(), p->nom(), *p });
+    }
+    std::sort (cles.begin(), cles.end(), [] (auto& a, auto& b)
+    {
+        if (a.rang != b.rang)
+            return a.rang < b.rang;
+        for (auto champ : { &Cle::plugin, &Cle::groupe })
+            if (const auto c = a.*champ == b.*champ ? 0 : (a.*champ).compareNatural (b.*champ); c != 0)
+                return c < 0;
+        return a.nom.compareNatural (b.nom) < 0;
+    });
+    for (auto& c : cles)
+        *debut++ = std::move (c.preset);
 }
 
 // Un réglage verrouillé dans le plugin (« inputLocked » pour « inputGain ») résiste au changement de preset.
@@ -225,14 +249,6 @@ inline std::unique_ptr<juce::XmlElement> lireModele (const juce::XmlElement* hot
     return xml != nullptr && xml->hasTagName ("appModel") ? std::move (xml) : nullptr;
 }
 
-// Neural DSP désigne le preset affiché par le hachage JUCE du chemin de son fichier (0 : inconnu).
-inline juce::int64 presetAffiche (const juce::MemoryBlock& etatHote)
-{
-    juce::MemoryBlock interne;
-    const auto xml = lireModele (juce::AudioProcessor::getXmlFromBinary (etatHote.getData(), (int) etatHote.getSize()).get(), interne);
-    return xml != nullptr ? xml->getStringAttribute ("presetUid").getLargeIntValue() : 0;
-}
-
 // « presetChanged » (le « * » devant le nom) est sur le nœud preset, ou sur la racine chez Soldano et Fortin.
 inline juce::XmlElement* porteurModifie (juce::XmlElement& modele)
 {
@@ -241,11 +257,16 @@ inline juce::XmlElement* porteurModifie (juce::XmlElement& modele)
     return preset != nullptr ? preset : &modele;
 }
 
-inline bool presetModifie (const juce::MemoryBlock& etatHote)
+// Neural DSP désigne le preset affiché par le hachage JUCE du chemin de son fichier (0 : inconnu).
+struct PresetAffiche { juce::int64 uid = 0; bool modifie = false; };
+
+inline PresetAffiche presetAffiche (const juce::MemoryBlock& etatHote)
 {
     juce::MemoryBlock interne;
     const auto xml = lireModele (juce::AudioProcessor::getXmlFromBinary (etatHote.getData(), (int) etatHote.getSize()).get(), interne);
-    return xml != nullptr && porteurModifie (*xml)->getStringAttribute ("presetChanged") == "true";
+    if (xml == nullptr)
+        return {};
+    return { xml->getStringAttribute ("presetUid").getLargeIntValue(), porteurModifie (*xml)->getStringAttribute ("presetChanged") == "true" };
 }
 
 // Applique « changement » à l'état interne du plugin et rend le nouvel état VST3 ; vide si le format n'est pas reconnu.

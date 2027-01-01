@@ -82,11 +82,30 @@ namespace sessions
         std::unique_ptr<juce::AudioFormatReader> r (juce::WavAudioFormat().createReaderFor (flux.release(), true));
         if (r == nullptr || r->numChannels < 1 || r->sampleRate <= 0 || r->lengthInSamples <= 0 || r->lengthInSamples > (juce::int64) (r->sampleRate * Prise::maxBlocs))
             return t;
+        if (r->lengthInSamples > std::numeric_limits<int>::max() || r->lengthInSamples * r->numChannels * r->bitsPerSample / 8 > f.getSize())
+            return t; // un en-tête faux ferait réserver toute la mémoire
         hz = r->sampleRate;
         t.setSize (2, (int) r->lengthInSamples);
         if (! r->read (&t, 0, t.getNumSamples(), 0, true, true))
             t.setSize (0, 0);
         return t;
+    }
+
+    // Range un dossier sous un nom libre, pour ne pas écrire par-dessus. Rend sa nouvelle place, ou l'ancienne en cas d'échec.
+    inline juce::File mettreDeCote (const juce::File& dossier)
+    {
+        const auto libre = dossier.getNonexistentSibling();
+        return dossier.exists() && dossier.moveFileTo (libre) ? libre : dossier;
+    }
+
+    // Sort d'un dossier de session les fichiers que Rack n'y a pas mis, comme un export rangé là. Faux s'il en reste un.
+    inline bool reprendreAutres (const juce::File& ancien, const juce::File& dossier)
+    {
+        auto tous = true;
+        for (auto& f : ancien.findChildFiles (juce::File::findFilesAndDirectories, false))
+            if (const auto nom = f.getFileName(); nom != "session.xml" && nom != "plugin.etat" && ! nom.matchesWildcard ("boucle-*-couche-*.wav", true))
+                tous = f.moveFileTo (dossier.getChildFile (nom).getNonexistentSibling()) && tous;
+        return tous;
     }
 
     // Écrit dans un dossier provisoire, puis remplace : une coupure ne détruit pas la version précédente.
@@ -140,6 +159,8 @@ namespace sessions
             return false;
 
         const auto ancien = dossier.getSiblingFile (dossier.getFileName() + ".ancien");
+        if (ancien.exists() && ! (dossier.exists() && reprendreAutres (ancien, dossier))) // reste d'un remplacement coupé
+            mettreDeCote (ancien);
         ancien.deleteRecursively();
         if (dossier.exists() && ! dossier.moveFileTo (ancien))
             return false;
@@ -148,15 +169,9 @@ namespace sessions
             ancien.moveFileTo (dossier);
             return false;
         }
-        ancien.deleteRecursively();
+        if (reprendreAutres (ancien, dossier))
+            ancien.deleteRecursively();
         return true;
-    }
-
-    // Range un dossier sous un nom libre, pour ne pas écrire par-dessus. Rend sa nouvelle place, ou l'ancienne en cas d'échec.
-    inline juce::File mettreDeCote (const juce::File& dossier)
-    {
-        const auto libre = dossier.getNonexistentSibling();
-        return dossier.exists() && dossier.moveFileTo (libre) ? libre : dossier;
     }
 
     struct Contenu { juce::String plugin, erreur; juce::MemoryBlock etatPlugin; };
@@ -171,16 +186,21 @@ namespace sessions
         if (studio.frequence() <= 0)
             return rate ("Aucune interface audio ouverte.");
 
-        const auto ancienne = x->getDoubleAttribute ("frequence");
+        // Une session peut venir de quelqu'un d'autre : rien n'y est tenu pour juste.
+        const auto nombre = [] (const juce::XmlElement& e, const char* nom, double defaut) { const auto v = e.getDoubleAttribute (nom, defaut); return std::isfinite (v) ? v : defaut; };
+        const auto ancienne = nombre (*x, "frequence", 0.0);
         auto ancienneBase = x->getStringAttribute ("base").getLargeIntValue();
-        const auto tempsBase = ancienneBase > 0 ? x->getDoubleAttribute ("tempsBase") : 0.0;
+        const auto tempsBase = ancienneBase > 0 ? nombre (*x, "tempsBase", 0.0) : 0.0;
         if (ancienneBase <= 0) // sessions écrites par la 0.3.0 d'essai : la plus courte boucle divise les autres
             for (auto* e : x->getChildWithTagNameIterator ("BOUCLE"))
                 if (const auto l = e->getStringAttribute ("longueur").getLargeIntValue(); l > 0)
                     ancienneBase = ancienneBase <= 0 ? l : juce::jmin (ancienneBase, l);
         if (ancienne <= 0 || ancienneBase <= 0)
             return rate ("Cette session est illisible.");
-        const auto base = juce::roundToInt ((double) ancienneBase * studio.frequence() / ancienne);
+        const auto baseExacte = (double) ancienneBase * studio.frequence() / ancienne;
+        if (! (baseExacte >= 1.0 && baseExacte <= studio.frequence() * Prise::maxBlocs))
+            return rate ("Cette session est illisible.");
+        const auto base = juce::roundToInt (baseExacte);
 
         std::vector<std::unique_ptr<Boucle>> lues;
         int n = 0;
@@ -188,7 +208,7 @@ namespace sessions
         {
             ++n;
             auto b = std::make_unique<Boucle>();
-            const auto tours = juce::jlimit<juce::int64> (1, 4096, juce::roundToInt ((double) e->getStringAttribute ("longueur").getLargeIntValue() / (double) ancienneBase));
+            const auto tours = (juce::int64) juce::roundToInt (juce::jlimit (1.0, 4096.0, (double) e->getStringAttribute ("longueur").getLargeIntValue() / (double) ancienneBase));
             const auto longueur = tours * base; // multiple exact de la base, même après conversion
             if (longueur > (juce::int64) (studio.frequence() * Prise::maxBlocs))
                 return rate ("Une boucle de cette session est trop longue.");
@@ -203,7 +223,7 @@ namespace sessions
             b->nom = e->getStringAttribute ("nom");
             b->detail = e->getStringAttribute ("detail");
             b->longueur = longueur;
-            b->volume = juce::jlimit (0.0f, 1.0f, (float) e->getDoubleAttribute ("volume", 0.8));
+            b->volume = juce::jlimit (0.0f, 1.0f, (float) nombre (*e, "volume", 0.8));
             const auto v = (float) e->getDoubleAttribute ("vitesse", 1.0);
             b->vitesse = v == 0.5f || v == 2.0f ? v : 1.0f;
             b->muet = e->getBoolAttribute ("muet");
@@ -216,7 +236,7 @@ namespace sessions
         if (studio.joue())
             studio.lireOuArreter();
         studio.toutSupprimer();
-        studio.metronome.bpm = juce::jlimit (40.0, 240.0, x->getDoubleAttribute ("bpm", 120.0));
+        studio.metronome.bpm = juce::jlimit (40.0, 240.0, nombre (*x, "bpm", 120.0));
         studio.metronome.choisirMesure (x->getIntAttribute ("mesure", 2));
         for (auto& b : lues)
             studio.ajouter (std::move (b), base, tempsBase);
@@ -225,6 +245,33 @@ namespace sessions
         r.plugin = x->getStringAttribute ("plugin");
         dossier.getChildFile ("plugin.etat").loadFileAsData (r.etatPlugin);
         return r;
+    }
+
+    // Ajoute un WAV comme boucle, à sa vitesse. Après une première boucle, du silence le complète jusqu'au tour suivant. Rend un message d'erreur, vide si tout va bien.
+    inline juce::String importer (Studio& studio, const juce::File& f)
+    {
+        if (studio.frequence() <= 0)
+            return "Aucune interface audio ouverte.";
+        double hz = 0;
+        const auto lu = lireWav (f, hz);
+        if (lu.getNumSamples() == 0)
+            return juce::String::fromUTF8 ("Ce fichier n'est pas un WAV lisible, ou dépasse 20 minutes.");
+        const auto longueur = lu.getNumSamples() * studio.frequence() / hz;
+        if (longueur < studio.frequence() / 10)
+            return "Ce son est trop court.";
+        auto son = convertir (lu, juce::roundToInt (longueur));
+        const auto base = studio.longueurBase();
+        const auto total = base > 0 ? base * juce::jmax<juce::int64> (1, (juce::int64) std::ceil ((double) son.getNumSamples() / (double) base - 0.02)) : son.getNumSamples(); // 2 % de trop : coupé
+        if (total > (juce::int64) (studio.frequence() * Prise::maxBlocs))
+            return juce::String::fromUTF8 ("Ce son, complété jusqu'au tour suivant, dépasse 20 minutes.");
+        son.setSize (2, (int) total, true, true);
+        auto b = std::make_unique<Boucle>();
+        b->nom = f.getFileNameWithoutExtension();
+        b->detail = juce::String::fromUTF8 ("WAV importé");
+        b->longueur = total;
+        b->prises.push_back (versPrise (son, (int) studio.frequence()));
+        studio.ajouter (std::move (b), base > 0 ? base : total, studio.tempsDansBase());
+        return {};
     }
 
     inline bool aConvertir (const Studio& studio)
